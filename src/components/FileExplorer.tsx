@@ -1,0 +1,1242 @@
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import {
+  Check,
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  FileJson,
+  FilePlus,
+  FileText,
+  Folder,
+  FolderArchive,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  Image as ImageIcon,
+  PanelLeftClose,
+  Pencil,
+  RotateCcw,
+  Square,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { EditorTab, VfsNode, VfsNodeType } from '../types';
+import {
+  getChildren,
+  getFileLanguageFromName,
+  getFolderDescendantIds,
+  getNodePath,
+  isDescendantOrSelf,
+  listAllFolders,
+  validateNodeName,
+  validateNodePathInput,
+} from '../lib/vfsUtils';
+import { Modal } from './ui/Modal';
+import { ConfirmModal } from './ConfirmModal';
+
+export interface ImportedVfsFileItem {
+  name: string;
+  content: string;
+  relativePath?: string;
+}
+
+interface FileExplorerProps {
+  nodes: Record<string, VfsNode>;
+  activeFileId: string | null;
+  expandedFolderIds: Record<string, boolean>;
+  isReadOnly?: boolean;
+  isCollabVirtualMode?: boolean;
+  activeCollabTab?: EditorTab;
+  onSelectCollabTab?: (tab: EditorTab) => void;
+  onSelectFile: (fileId: string) => void;
+  onToggleFolder: (folderId: string) => void;
+  onCreateNode: (
+    parentId: string | null,
+    type: VfsNodeType,
+    name: string
+  ) => { ok: boolean; error?: string; id?: string };
+  onRenameNode: (nodeId: string, newName: string) => { ok: boolean; error?: string };
+  onMoveNode: (nodeId: string, targetParentId: string | null) => { ok: boolean; error?: string };
+  onDeleteNode: (nodeId: string) => void;
+  onDeleteNodes?: (nodeIds: string[]) => void;
+  onImportFiles?: (
+    files: ImportedVfsFileItem[],
+    targetParentId: string | null
+  ) => { ok: boolean; count: number; error?: string };
+  onResetSample: () => void;
+  onExportZip: () => void;
+  onCollapse: () => void;
+  isExportingZip?: boolean;
+  className?: string;
+}
+
+function FileTypeIcon({ fileName }: { fileName: string }) {
+  const lang = getFileLanguageFromName(fileName);
+  switch (lang) {
+    case 'html':
+      return <FileCode2 className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />;
+    case 'css':
+      return <FileCode2 className="w-3.5 h-3.5 text-info flex-shrink-0" strokeWidth={1.75} />;
+    case 'js':
+      return <FileCode2 className="w-3.5 h-3.5 text-warning flex-shrink-0" strokeWidth={1.75} />;
+    case 'json':
+      return <FileJson className="w-3.5 h-3.5 text-success flex-shrink-0" strokeWidth={1.75} />;
+    case 'svg':
+      return <ImageIcon className="w-3.5 h-3.5 text-accent-2 flex-shrink-0" strokeWidth={1.75} />;
+    default:
+      return <FileText className="w-3.5 h-3.5 text-secondary flex-shrink-0" strokeWidth={1.75} />;
+  }
+}
+
+export const FileExplorer: React.FC<FileExplorerProps> = ({
+  nodes,
+  activeFileId,
+  expandedFolderIds,
+  isReadOnly = false,
+  isCollabVirtualMode = false,
+  activeCollabTab = 'html',
+  onSelectCollabTab,
+  onSelectFile,
+  onToggleFolder,
+  onCreateNode,
+  onRenameNode,
+  onMoveNode,
+  onDeleteNode,
+  onDeleteNodes,
+  onImportFiles,
+  onResetSample,
+  onExportZip,
+  onCollapse,
+  isExportingZip = false,
+  className = '',
+}) => {
+  const [creatingState, setCreatingState] = useState<{
+    parentId: string | null;
+    type: VfsNodeType;
+  } | null>(null);
+  const [createValue, setCreateValue] = useState('');
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renameError, setRenameError] = useState<string | null>(null);
+
+  const [moveModalNodeId, setMoveModalNodeId] = useState<string | null>(null);
+  const [moveTargetParentId, setMoveTargetParentId] = useState<string | null>(null);
+
+  const [pendingDeleteFolder, setPendingDeleteFolder] = useState<{
+    id: string;
+    name: string;
+    itemCount: number;
+  } | null>(null);
+
+  const [isSelectMode, setIsSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [pendingBatchDelete, setPendingBatchDelete] = useState<{
+    ids: string[];
+    totalCount: number;
+    includesFolder: boolean;
+  } | null>(null);
+
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    nodeId: string | null;
+  } | null>(null);
+
+  const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+  const [dragOverFolderId, setDragOverFolderId] = useState<string | 'root' | null>(null);
+  const [isExternalFileDragOver, setIsExternalFileDragOver] = useState(false);
+
+  const createInputRef = useRef<HTMLInputElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const fileUploadInputRef = useRef<HTMLInputElement>(null);
+  const importTargetParentIdRef = useRef<string | null>(null);
+
+  const canModifyTree = !isReadOnly && !isCollabVirtualMode;
+
+  useEffect(() => {
+    if (creatingState) {
+      const timer = setTimeout(() => {
+        createInputRef.current?.focus();
+      }, 25);
+      return () => clearTimeout(timer);
+    }
+  }, [creatingState]);
+
+  useEffect(() => {
+    if (renamingId) {
+      const timer = setTimeout(() => {
+        const input = renameInputRef.current;
+        if (!input) return;
+        input.focus();
+        const dotIdx = input.value.lastIndexOf('.');
+        if (dotIdx > 0) {
+          input.setSelectionRange(0, dotIdx);
+        } else {
+          input.select();
+        }
+      }, 25);
+      return () => clearTimeout(timer);
+    }
+  }, [renamingId]);
+
+  // Prune stale selections when nodes change
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      const next: Record<string, boolean> = {};
+      let changed = false;
+      for (const [id, checked] of Object.entries(prev)) {
+        if (checked && nodes[id]) {
+          next[id] = true;
+        } else if (checked) {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (Object.keys(nodes).length === 0) {
+      setIsSelectMode(false);
+    }
+  }, [nodes]);
+
+  // Close context menu on click outside or Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleClose = () => setContextMenu(null);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('click', handleClose);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('click', handleClose);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [contextMenu]);
+
+  const startCreate = (parentId: string | null, type: VfsNodeType) => {
+    if (!canModifyTree) return;
+    setIsSelectMode(false);
+    setContextMenu(null);
+    if (parentId && !expandedFolderIds[parentId]) {
+      onToggleFolder(parentId);
+    }
+    setRenamingId(null);
+    setRenameError(null);
+    setCreatingState({ parentId, type });
+    setCreateValue('');
+    setCreateError(null);
+  };
+
+  const cancelCreate = () => {
+    setCreatingState(null);
+    setCreateValue('');
+    setCreateError(null);
+  };
+
+  const commitCreate = () => {
+    if (!creatingState) return;
+    const validation = validateNodePathInput(nodes, createValue, creatingState.parentId);
+    if (!validation.valid) {
+      setCreateError(validation.error || 'Tên không hợp lệ.');
+      createInputRef.current?.focus();
+      return;
+    }
+    const res = onCreateNode(creatingState.parentId, creatingState.type, createValue.trim());
+    if (!res.ok) {
+      setCreateError(res.error || 'Không thể tạo.');
+      createInputRef.current?.focus();
+      return;
+    }
+    setCreatingState(null);
+    setCreateValue('');
+    setCreateError(null);
+  };
+
+  const startRename = (node: VfsNode) => {
+    if (!canModifyTree) return;
+    setContextMenu(null);
+    setCreatingState(null);
+    setCreateError(null);
+    setRenamingId(node.id);
+    setRenameValue(node.name);
+    setRenameError(null);
+  };
+
+  const cancelRename = () => {
+    setRenamingId(null);
+    setRenameValue('');
+    setRenameError(null);
+  };
+
+  const commitRename = (node: VfsNode) => {
+    const trimmed = renameValue.trim();
+    if (!trimmed || trimmed === node.name) {
+      cancelRename();
+      return;
+    }
+    const validation = validateNodeName(nodes, trimmed, node.parentId, node.id);
+    if (!validation.valid) {
+      setRenameError(validation.error || 'Tên không hợp lệ.');
+      return;
+    }
+    const res = onRenameNode(node.id, validation.name);
+    if (!res.ok) {
+      setRenameError(res.error || 'Không thể đổi tên.');
+      return;
+    }
+    cancelRename();
+  };
+
+  const performDeleteIds = (ids: string[]) => {
+    if (ids.length === 0) return;
+    if (onDeleteNodes) {
+      onDeleteNodes(ids);
+    } else {
+      for (const id of ids) {
+        onDeleteNode(id);
+      }
+    }
+  };
+
+  const handleRequestDelete = (node: VfsNode) => {
+    if (!canModifyTree) return;
+    setContextMenu(null);
+    if (node.type === 'folder') {
+      const descendants = getFolderDescendantIds(nodes, node.id);
+      if (descendants.length > 0) {
+        setPendingDeleteFolder({
+          id: node.id,
+          name: node.name,
+          itemCount: descendants.length,
+        });
+        return;
+      }
+    }
+    performDeleteIds([node.id]);
+  };
+
+  const selectedIdList = useMemo(
+    () => Object.keys(selectedIds).filter((id) => selectedIds[id] && Boolean(nodes[id])),
+    [selectedIds, nodes]
+  );
+
+  const toggleSelectNode = (nodeId: string) => {
+    setSelectedIds((prev) => ({
+      ...prev,
+      [nodeId]: !prev[nodeId],
+    }));
+  };
+
+  const handleSelectAllToggle = () => {
+    const allIds = Object.keys(nodes);
+    if (allIds.length === 0) return;
+    const allSelected = allIds.every((id) => selectedIds[id]);
+    if (allSelected) {
+      setSelectedIds({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const id of allIds) next[id] = true;
+      setSelectedIds(next);
+    }
+  };
+
+  const handleRequestBatchDelete = () => {
+    if (!canModifyTree || selectedIdList.length === 0) return;
+    const expandedRemoval = new Set<string>(selectedIdList);
+    let includesFolder = false;
+    for (const id of selectedIdList) {
+      const n = nodes[id];
+      if (!n) continue;
+      if (n.type === 'folder') {
+        includesFolder = true;
+        for (const desc of getFolderDescendantIds(nodes, id)) {
+          expandedRemoval.add(desc);
+        }
+      }
+    }
+    setPendingBatchDelete({
+      ids: selectedIdList,
+      totalCount: expandedRemoval.size,
+      includesFolder,
+    });
+  };
+
+  const openFilePicker = (targetParentId: string | null) => {
+    if (!canModifyTree || !onImportFiles) return;
+    setContextMenu(null);
+    importTargetParentIdRef.current = targetParentId;
+    if (fileUploadInputRef.current) {
+      fileUploadInputRef.current.value = '';
+      fileUploadInputRef.current.click();
+    }
+  };
+
+  const readBrowserFilesAndImport = async (
+    fileList: FileList | File[],
+    targetParentId: string | null
+  ) => {
+    if (!canModifyTree || !onImportFiles) return;
+    const filesArray = Array.from(fileList);
+    if (filesArray.length === 0) return;
+
+    const imported: ImportedVfsFileItem[] = [];
+    for (const file of filesArray) {
+      // Skip oversized binary files (> 2MB) to keep localStorage & browser smooth
+      if (file.size > 2 * 1024 * 1024) continue;
+      try {
+        const content = await file.text();
+        imported.push({
+          name: file.name,
+          content,
+          relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined,
+        });
+      } catch {
+        // Ignore unreadable files
+      }
+    }
+    if (imported.length > 0) {
+      onImportFiles(imported, targetParentId);
+    }
+  };
+
+  const openMoveModal = (node: VfsNode) => {
+    if (!canModifyTree) return;
+    setContextMenu(null);
+    setMoveModalNodeId(node.id);
+    setMoveTargetParentId(node.parentId ?? null);
+  };
+
+  const validMoveFolders = useMemo(() => {
+    if (!moveModalNodeId) return [];
+    const node = nodes[moveModalNodeId];
+    if (!node) return [];
+    return listAllFolders(nodes).filter(({ node: folderNode }) => {
+      if (node.type === 'folder' && isDescendantOrSelf(nodes, node.id, folderNode.id)) {
+        return false;
+      }
+      return folderNode.id !== node.id;
+    });
+  }, [moveModalNodeId, nodes]);
+
+  const handleDragStart = (e: React.DragEvent, nodeId: string) => {
+    if (!canModifyTree || isSelectMode) {
+      e.preventDefault();
+      return;
+    }
+    setDraggingNodeId(nodeId);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', nodeId);
+  };
+
+  const handleDropOnTarget = (e: React.DragEvent, targetFolderId: string | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsExternalFileDragOver(false);
+    setDragOverFolderId(null);
+
+    if (!canModifyTree) return;
+
+    // External files dropped from computer
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0 && !draggingNodeId) {
+      void readBrowserFilesAndImport(e.dataTransfer.files, targetFolderId);
+      return;
+    }
+
+    const draggedId = draggingNodeId || e.dataTransfer.getData('text/plain');
+    setDraggingNodeId(null);
+    if (!draggedId || !nodes[draggedId]) return;
+    if (targetFolderId && isDescendantOrSelf(nodes, draggedId, targetFolderId)) return;
+    if ((nodes[draggedId].parentId ?? null) === targetFolderId) return;
+    onMoveNode(draggedId, targetFolderId);
+  };
+
+  const renderCreateInput = (depth: number) => {
+    if (!creatingState) return null;
+    const isFolder = creatingState.type === 'folder';
+    return (
+      <div
+        className="px-2 py-1"
+        style={{ paddingLeft: `${depth * 14 + 8}px` }}
+      >
+        <div
+          className={`flex items-center gap-1 bg-input border rounded-[var(--radius-xs)] px-1.5 py-1 ${
+            createError ? 'border-danger' : 'border-focus'
+          }`}
+        >
+          {isFolder ? (
+            <Folder className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />
+          ) : (
+            <FileCode2 className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />
+          )}
+          <input
+            ref={createInputRef}
+            type="text"
+            value={createValue}
+            onChange={(e) => {
+              setCreateValue(e.target.value);
+              if (createError) setCreateError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitCreate();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelCreate();
+              }
+            }}
+            onBlur={() => {
+              if (!createValue.trim()) {
+                cancelCreate();
+              }
+            }}
+            placeholder={isFolder ? 'tên thư mục...' : 'vd: about.html hoặc css/a.css'}
+            aria-label={isFolder ? 'Tên thư mục mới' : 'Tên tệp mới'}
+            className="w-full min-w-0 bg-transparent text-xs text-primary placeholder-muted outline-none"
+          />
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={commitCreate}
+            title="Xác nhận tạo"
+            aria-label="Xác nhận tạo"
+            className="p-0.5 rounded text-success hover:bg-[var(--border-subtle)] cursor-pointer flex-shrink-0"
+          >
+            <Check className="w-3.5 h-3.5" strokeWidth={2} />
+          </button>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={cancelCreate}
+            title="Hủy"
+            aria-label="Hủy tạo"
+            className="p-0.5 rounded text-muted hover:text-danger hover:bg-danger-soft cursor-pointer flex-shrink-0"
+          >
+            <X className="w-3.5 h-3.5" strokeWidth={2} />
+          </button>
+        </div>
+        {createError && (
+          <p className="mt-1 text-[10px] text-danger leading-tight">{createError}</p>
+        )}
+      </div>
+    );
+  };
+
+  const renderNodes = (parentId: string | null, depth: number): React.ReactNode => {
+    const children = getChildren(nodes, parentId);
+    return (
+      <>
+        {creatingState && creatingState.parentId === parentId && renderCreateInput(depth)}
+        {children.map((node) => {
+          const isFolder = node.type === 'folder';
+          const isExpanded = isFolder ? Boolean(expandedFolderIds[node.id]) : false;
+          const isActive = !isFolder && activeFileId === node.id;
+          const isRenaming = renamingId === node.id;
+          const isDropTarget = isFolder && dragOverFolderId === node.id;
+          const isChecked = Boolean(selectedIds[node.id]);
+
+          if (isRenaming) {
+            return (
+              <div
+                key={node.id}
+                className="px-2 py-1"
+                style={{ paddingLeft: `${depth * 14 + 8}px` }}
+              >
+                <div
+                  className={`flex items-center gap-1 bg-input border rounded-[var(--radius-xs)] px-1.5 py-1 ${
+                    renameError ? 'border-danger' : 'border-focus'
+                  }`}
+                >
+                  {isFolder ? (
+                    <Folder className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />
+                  ) : (
+                    <FileTypeIcon fileName={node.name} />
+                  )}
+                  <input
+                    ref={renameInputRef}
+                    type="text"
+                    value={renameValue}
+                    onChange={(e) => {
+                      setRenameValue(e.target.value);
+                      if (renameError) setRenameError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitRename(node);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        cancelRename();
+                      }
+                    }}
+                    onBlur={() => {
+                      if (!renameError) {
+                        commitRename(node);
+                      }
+                    }}
+                    aria-label="Đổi tên"
+                    className="w-full min-w-0 bg-transparent text-xs text-primary outline-none"
+                  />
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => commitRename(node)}
+                    title="Lưu tên"
+                    aria-label="Lưu tên"
+                    className="p-0.5 rounded text-success hover:bg-[var(--border-subtle)] cursor-pointer flex-shrink-0"
+                  >
+                    <Check className="w-3.5 h-3.5" strokeWidth={2} />
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={cancelRename}
+                    title="Hủy"
+                    aria-label="Hủy đổi tên"
+                    className="p-0.5 rounded text-muted hover:text-danger hover:bg-danger-soft cursor-pointer flex-shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" strokeWidth={2} />
+                  </button>
+                </div>
+                {renameError && (
+                  <p className="mt-1 text-[10px] text-danger leading-tight">{renameError}</p>
+                )}
+              </div>
+            );
+          }
+
+          return (
+            <div key={node.id}>
+              <div
+                draggable={canModifyTree && !isSelectMode}
+                onDragStart={(e) => handleDragStart(e, node.id)}
+                onDragEnd={() => {
+                  setDraggingNodeId(null);
+                  setDragOverFolderId(null);
+                }}
+                onDragOver={(e) => {
+                  if (!canModifyTree || !isFolder) return;
+                  const hasExternalFiles = Boolean(e.dataTransfer.types?.includes('Files'));
+                  if (!hasExternalFiles && !draggingNodeId) return;
+                  if (draggingNodeId && isDescendantOrSelf(nodes, draggingNodeId, node.id)) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = hasExternalFiles ? 'copy' : 'move';
+                  if (dragOverFolderId !== node.id) {
+                    setDragOverFolderId(node.id);
+                  }
+                }}
+                onDragLeave={() => {
+                  if (dragOverFolderId === node.id) {
+                    setDragOverFolderId(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  if (isFolder) handleDropOnTarget(e, node.id);
+                }}
+                onContextMenu={(e) => {
+                  if (!canModifyTree) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setContextMenu({ x: e.clientX, y: e.clientY, nodeId: node.id });
+                }}
+                className={`group flex items-center justify-between gap-1 pr-1.5 min-h-[30px] text-xs transition-colors border-l-2 ${
+                  isDropTarget
+                    ? 'bg-accent-soft border-accent text-accent'
+                    : isSelectMode && isChecked
+                    ? 'bg-danger-soft/60 border-danger text-primary font-medium'
+                    : isActive
+                    ? 'bg-accent-soft text-accent border-accent font-semibold'
+                    : 'border-transparent text-secondary hover:text-primary hover:bg-[var(--border-subtle)]'
+                }`}
+                style={{ paddingLeft: `${depth * 14 + 6}px` }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isSelectMode) {
+                      toggleSelectNode(node.id);
+                      return;
+                    }
+                    if (isFolder) {
+                      onToggleFolder(node.id);
+                    } else {
+                      onSelectFile(node.id);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!canModifyTree || isSelectMode) return;
+                    if (e.key === 'Delete') {
+                      e.preventDefault();
+                      handleRequestDelete(node);
+                    } else if (e.key === 'F2') {
+                      e.preventDefault();
+                      startRename(node);
+                    }
+                  }}
+                  className="flex-1 min-w-0 flex items-center gap-1.5 py-1 text-left cursor-pointer focus:outline-none"
+                  title={getNodePath(nodes, node.id)}
+                >
+                  {isSelectMode && (
+                    <span className="flex-shrink-0 text-accent" aria-hidden="true">
+                      {isChecked ? (
+                        <CheckSquare className="w-3.5 h-3.5 text-danger" strokeWidth={2} />
+                      ) : (
+                        <Square className="w-3.5 h-3.5 text-muted" strokeWidth={1.75} />
+                      )}
+                    </span>
+                  )}
+                  {isFolder ? (
+                    <>
+                      {isExpanded ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-muted flex-shrink-0" strokeWidth={1.75} />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-muted flex-shrink-0" strokeWidth={1.75} />
+                      )}
+                      {isExpanded ? (
+                        <FolderOpen className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />
+                      ) : (
+                        <Folder className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span className="w-3.5 flex-shrink-0" />
+                      <FileTypeIcon fileName={node.name} />
+                    </>
+                  )}
+                  <span className="truncate">{node.name}</span>
+                </button>
+
+                {canModifyTree && !isSelectMode && (
+                  <div className="flex items-center gap-0.5 flex-shrink-0">
+                    {isFolder && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startCreate(node.id, 'file');
+                          }}
+                          title="Thêm tệp vào thư mục này"
+                          aria-label={`Thêm tệp vào ${node.name}`}
+                          className="p-1 rounded-[var(--radius-xs)] text-muted hover:text-accent hover:bg-panel opacity-75 group-hover:opacity-100 transition-opacity cursor-pointer"
+                        >
+                          <FilePlus className="w-3 h-3" strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            startCreate(node.id, 'folder');
+                          }}
+                          title="Tạo thư mục con"
+                          aria-label={`Tạo thư mục con trong ${node.name}`}
+                          className="hidden sm:inline-flex p-1 rounded-[var(--radius-xs)] text-muted hover:text-primary hover:bg-panel sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity cursor-pointer"
+                        >
+                          <FolderPlus className="w-3 h-3" strokeWidth={1.75} />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        startRename(node);
+                      }}
+                      title="Đổi tên"
+                      aria-label={`Đổi tên ${node.name}`}
+                      className="p-1 rounded-[var(--radius-xs)] text-muted hover:text-primary hover:bg-panel opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity cursor-pointer"
+                    >
+                      <Pencil className="w-3 h-3" strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openMoveModal(node);
+                      }}
+                      title="Di chuyển"
+                      aria-label={`Di chuyển ${node.name}`}
+                      className="hidden sm:inline-flex p-1 rounded-[var(--radius-xs)] text-muted hover:text-primary hover:bg-panel sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity cursor-pointer"
+                    >
+                      <FolderInput className="w-3 h-3" strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRequestDelete(node);
+                      }}
+                      title={`Xóa ${node.name}`}
+                      aria-label={`Xóa ${node.name}`}
+                      className="p-1 rounded-[var(--radius-xs)] text-muted hover:text-danger hover:bg-danger-soft opacity-70 group-hover:opacity-100 transition-opacity cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                )}
+              </div>
+              {isFolder && isExpanded && renderNodes(node.id, depth + 1)}
+            </div>
+          );
+        })}
+      </>
+    );
+  };
+
+  const collabVirtualEntries: Array<{ tab: EditorTab; path: string; name: string }> = [
+    { tab: 'html', path: 'index.html', name: 'index.html' },
+    { tab: 'css', path: 'css/style.css', name: 'style.css' },
+    { tab: 'js', path: 'js/main.js', name: 'main.js' },
+  ];
+
+  const moveSourceNode = moveModalNodeId ? nodes[moveModalNodeId] : null;
+  const totalItems = Object.keys(nodes).length;
+  const contextTargetNode = contextMenu?.nodeId ? nodes[contextMenu.nodeId] : null;
+  const allSelected = totalItems > 0 && Object.keys(nodes).every((id) => selectedIds[id]);
+
+  return (
+    <aside
+      aria-label="Trình quản lý tệp"
+      className={`flex flex-col h-full bg-panel border-r border-subtle text-primary select-none min-w-0 relative ${className}`}
+    >
+      {/* Hidden native file picker for adding files from device */}
+      {canModifyTree && onImportFiles && (
+        <input
+          ref={fileUploadInputRef}
+          type="file"
+          multiple
+          accept=".html,.htm,.css,.js,.mjs,.cjs,.json,.svg,.md,.txt,.xml"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void readBrowserFilesAndImport(e.target.files, importTargetParentIdRef.current);
+            }
+          }}
+        />
+      )}
+
+      {/* Explorer Header */}
+      <div className="h-10 px-2.5 flex items-center justify-between gap-1.5 border-b border-subtle bg-elevated flex-shrink-0">
+        <span className="text-[11px] font-bold uppercase tracking-wider text-secondary truncate">
+          Tệp dự án
+        </span>
+        <div className="flex items-center gap-1 flex-shrink-0">
+          {canModifyTree && totalItems > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setIsSelectMode((prev) => {
+                  const next = !prev;
+                  if (!next) setSelectedIds({});
+                  return next;
+                });
+              }}
+              aria-pressed={isSelectMode}
+              title={isSelectMode ? 'Thoát chế độ chọn xóa' : 'Chọn nhiều tệp để xóa'}
+              className={`px-1.5 py-1 rounded-[var(--radius-xs)] text-[10px] font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+                isSelectMode
+                  ? 'bg-danger-soft text-danger border-danger/40'
+                  : 'bg-panel text-secondary border-subtle hover:text-danger hover:border-danger/40'
+              }`}
+            >
+              {isSelectMode ? 'Xong' : 'Chọn xóa'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onCollapse}
+            title="Thu gọn cây thư mục"
+            aria-label="Thu gọn cây thư mục"
+            className="p-1.5 rounded-[var(--radius-xs)] text-muted hover:text-primary hover:bg-[var(--border-subtle)] cursor-pointer transition-colors"
+          >
+            <PanelLeftClose className="w-3.5 h-3.5" strokeWidth={1.75} />
+          </button>
+        </div>
+      </div>
+
+      {/* Primary Add / Import / Delete Toolbar */}
+      {!isCollabVirtualMode && (
+        <div className="px-2 py-1.5 border-b border-subtle bg-elevated/50 space-y-1.5 flex-shrink-0">
+          {isSelectMode ? (
+            <div className="flex items-center justify-between gap-1.5">
+              <button
+                type="button"
+                onClick={handleSelectAllToggle}
+                className="px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary cursor-pointer transition-colors"
+              >
+                {allSelected ? 'Bỏ chọn' : 'Chọn tất cả'}
+              </button>
+              <button
+                type="button"
+                onClick={handleRequestBatchDelete}
+                disabled={selectedIdList.length === 0}
+                className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-xs)] bg-danger text-white text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-opacity disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Trash2 className="w-3 h-3 flex-shrink-0" strokeWidth={1.75} />
+                <span className="truncate">
+                  Xóa{selectedIdList.length > 0 ? ` (${selectedIdList.length})` : ''}
+                </span>
+              </button>
+            </div>
+          ) : (
+            <>
+              {canModifyTree && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => startCreate(null, 'file')}
+                    title="Tạo tệp mới (hỗ trợ cả đường dẫn như pages/about.html)"
+                    className="flex-1 min-w-0 px-1.5 py-1 rounded-[var(--radius-xs)] bg-accent-soft hover:bg-accent hover:text-accent-on text-accent border border-[var(--accent-base)]/30 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <FilePlus className="w-3 h-3 flex-shrink-0" strokeWidth={2} />
+                    <span className="truncate">+ Tệp</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startCreate(null, 'folder')}
+                    title="Tạo thư mục mới"
+                    className="flex-1 min-w-0 px-1.5 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <FolderPlus className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">Thư mục</span>
+                  </button>
+                  {onImportFiles && (
+                    <button
+                      type="button"
+                      onClick={() => openFilePicker(null)}
+                      title="Thêm tệp có sẵn từ máy tính vào dự án"
+                      aria-label="Tải tệp từ máy tính"
+                      className="px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors flex-shrink-0"
+                    >
+                      <Upload className="w-3 h-3 flex-shrink-0" strokeWidth={1.75} />
+                      <span className="hidden lg:inline">Tải tệp</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={onExportZip}
+                  disabled={isExportingZip}
+                  className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                  title="Tải xuống toàn bộ thư mục và tệp dưới dạng .zip"
+                >
+                  <FolderArchive className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
+                  <span className="truncate">Xuất ZIP</span>
+                </button>
+                {canModifyTree && (
+                  <button
+                    type="button"
+                    onClick={onResetSample}
+                    className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    title="Tạo lại cấu trúc mẫu (index.html, css/style.css, js/main.js)"
+                  >
+                    <RotateCcw className="w-3 h-3 flex-shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">Dự án mẫu</span>
+                  </button>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* File Tree */}
+      <div
+        className={`flex-1 overflow-y-auto overscroll-contain py-1.5 ${
+          dragOverFolderId === 'root' || isExternalFileDragOver ? 'bg-accent-soft/40' : ''
+        }`}
+        onDragOver={(e) => {
+          if (!canModifyTree) return;
+          const hasExternalFiles = Boolean(e.dataTransfer.types?.includes('Files'));
+          if (!hasExternalFiles && !draggingNodeId) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = hasExternalFiles ? 'copy' : 'move';
+          if (hasExternalFiles) {
+            if (!isExternalFileDragOver) setIsExternalFileDragOver(true);
+          } else if (dragOverFolderId !== 'root') {
+            setDragOverFolderId('root');
+          }
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) {
+            setDragOverFolderId(null);
+            setIsExternalFileDragOver(false);
+          }
+        }}
+        onDrop={(e) => {
+          if (canModifyTree && (draggingNodeId || (e.dataTransfer.files && e.dataTransfer.files.length > 0))) {
+            handleDropOnTarget(e, null);
+          }
+        }}
+        onContextMenu={(e) => {
+          if (!canModifyTree) return;
+          if (e.target === e.currentTarget) {
+            e.preventDefault();
+            setContextMenu({ x: e.clientX, y: e.clientY, nodeId: null });
+          }
+        }}
+      >
+        {isCollabVirtualMode ? (
+          <div className="space-y-0.5 px-1">
+            <p className="px-2 py-1.5 text-[10px] text-muted leading-snug">
+              Dự án nhóm đồng bộ trực tiếp 3 tệp HTML / CSS / JS:
+            </p>
+            {collabVirtualEntries.map((item) => {
+              const isActive = activeCollabTab === item.tab;
+              return (
+                <button
+                  key={item.tab}
+                  type="button"
+                  onClick={() => onSelectCollabTab?.(item.tab)}
+                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--radius-xs)] text-xs text-left cursor-pointer transition-colors ${
+                    isActive
+                      ? 'bg-accent-soft text-accent font-semibold'
+                      : 'text-secondary hover:text-primary hover:bg-[var(--border-subtle)]'
+                  }`}
+                >
+                  <FileTypeIcon fileName={item.name} />
+                  <span className="truncate">{item.path}</span>
+                </button>
+              );
+            })}
+            <p className="px-2 pt-2 text-[10px] text-muted leading-snug">
+              Để thêm hoặc xóa tệp & thư mục tự do, hãy chuyển sang trình soạn thảo cá nhân.
+            </p>
+          </div>
+        ) : totalItems === 0 && !creatingState ? (
+          <div className="px-3 py-6 text-center space-y-2.5">
+            <p className="text-xs text-muted">Chưa có tệp hoặc thư mục nào.</p>
+            {canModifyTree && (
+              <div className="flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => startCreate(null, 'file')}
+                  className="px-2.5 py-1.5 rounded-[var(--radius-sm)] bg-accent text-accent-on text-xs font-medium cursor-pointer"
+                >
+                  + Tạo tệp mới
+                </button>
+                {onImportFiles && (
+                  <button
+                    type="button"
+                    onClick={() => openFilePicker(null)}
+                    className="px-2.5 py-1.5 rounded-[var(--radius-sm)] bg-elevated border border-default text-xs text-primary hover:border-[var(--accent-base)] cursor-pointer"
+                  >
+                    Tải tệp từ máy tính
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onResetSample}
+                  className="px-2.5 py-1.5 rounded-[var(--radius-sm)] bg-elevated border border-default text-xs text-secondary hover:text-primary cursor-pointer"
+                >
+                  Khôi phục dự án mẫu
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          renderNodes(null, 0)
+        )}
+      </div>
+
+      {/* Right-click Context Menu */}
+      {contextMenu && canModifyTree && (
+        <div
+          role="menu"
+          style={{
+            position: 'fixed',
+            top: Math.min(contextMenu.y, typeof window !== 'undefined' ? window.innerHeight - 220 : contextMenu.y),
+            left: Math.min(contextMenu.x, typeof window !== 'undefined' ? window.innerWidth - 190 : contextMenu.x),
+          }}
+          onClick={(e) => e.stopPropagation()}
+          className="z-50 w-44 py-1 bg-elevated border border-default rounded-[var(--radius-md)] shadow-[var(--shadow-overlay)] text-xs text-primary"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const targetFolderId =
+                contextTargetNode?.type === 'folder'
+                  ? contextTargetNode.id
+                  : contextTargetNode?.parentId ?? null;
+              startCreate(targetFolderId, 'file');
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+          >
+            <FilePlus className="w-3.5 h-3.5 text-accent" />
+            <span>Tệp mới</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const targetFolderId =
+                contextTargetNode?.type === 'folder'
+                  ? contextTargetNode.id
+                  : contextTargetNode?.parentId ?? null;
+              startCreate(targetFolderId, 'folder');
+            }}
+            className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+          >
+            <FolderPlus className="w-3.5 h-3.5 text-accent" />
+            <span>Thư mục mới</span>
+          </button>
+          {onImportFiles && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetFolderId =
+                  contextTargetNode?.type === 'folder'
+                    ? contextTargetNode.id
+                    : contextTargetNode?.parentId ?? null;
+                openFilePicker(targetFolderId);
+              }}
+              className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5 text-secondary" />
+              <span>Tải tệp vào đây</span>
+            </button>
+          )}
+          {contextTargetNode && (
+            <>
+              <div className="my-1 border-t border-subtle" />
+              <button
+                type="button"
+                onClick={() => startRename(contextTargetNode)}
+                className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-secondary" />
+                <span>Đổi tên</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openMoveModal(contextTargetNode)}
+                className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+              >
+                <FolderInput className="w-3.5 h-3.5 text-secondary" />
+                <span>Di chuyển</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleRequestDelete(contextTargetNode)}
+                className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-danger hover:bg-danger-soft cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Xóa</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Move Node Modal */}
+      <Modal
+        isOpen={Boolean(moveModalNodeId && moveSourceNode)}
+        onClose={() => setMoveModalNodeId(null)}
+        title={`Di chuyển "${moveSourceNode?.name || ''}"`}
+        description="Chọn thư mục đích trong dự án"
+        maxWidth="sm"
+        footer={
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setMoveModalNodeId(null)}
+              className="px-3.5 py-1.5 rounded-[var(--radius-sm)] border border-default bg-panel text-xs font-medium text-secondary hover:text-primary cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (moveSourceNode) {
+                  onMoveNode(moveSourceNode.id, moveTargetParentId);
+                }
+                setMoveModalNodeId(null);
+              }}
+              className="px-3.5 py-1.5 rounded-[var(--radius-sm)] bg-accent text-accent-on text-xs font-semibold hover:bg-[var(--accent-hover)] cursor-pointer"
+            >
+              Di chuyển vào đây
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-1.5 max-h-64 overflow-y-auto">
+          <button
+            type="button"
+            onClick={() => setMoveTargetParentId(null)}
+            className={`w-full flex items-center gap-2 px-3 py-2 rounded-[var(--radius-sm)] text-xs text-left cursor-pointer border transition-colors ${
+              moveTargetParentId === null
+                ? 'bg-accent-soft border-accent text-accent font-semibold'
+                : 'bg-panel border-subtle text-secondary hover:text-primary'
+            }`}
+          >
+            <Folder className="w-4 h-4 flex-shrink-0" strokeWidth={1.75} />
+            <span>/ (Thư mục gốc)</span>
+          </button>
+
+          {validMoveFolders.map(({ node: folderNode, path }) => (
+            <button
+              key={folderNode.id}
+              type="button"
+              onClick={() => setMoveTargetParentId(folderNode.id)}
+              className={`w-full flex items-center gap-2 px-3 py-2 rounded-[var(--radius-sm)] text-xs text-left cursor-pointer border transition-colors ${
+                moveTargetParentId === folderNode.id
+                  ? 'bg-accent-soft border-accent text-accent font-semibold'
+                  : 'bg-panel border-subtle text-secondary hover:text-primary'
+              }`}
+            >
+              <Folder className="w-4 h-4 text-accent flex-shrink-0" strokeWidth={1.75} />
+              <span className="truncate font-mono">/{path}</span>
+            </button>
+          ))}
+        </div>
+      </Modal>
+
+      {/* Confirm deleting non-empty folder */}
+      <ConfirmModal
+        isOpen={Boolean(pendingDeleteFolder)}
+        title={`Xóa thư mục "${pendingDeleteFolder?.name || ''}"?`}
+        message={`Thư mục này đang chứa ${pendingDeleteFolder?.itemCount || 0} tệp/thư mục con. Xóa thư mục sẽ xóa toàn bộ nội dung bên trong và không thể hoàn tác.`}
+        confirmText="Xóa thư mục"
+        cancelText="Hủy bỏ"
+        isDangerous={true}
+        onConfirm={() => {
+          if (pendingDeleteFolder) {
+            performDeleteIds([pendingDeleteFolder.id]);
+          }
+          setPendingDeleteFolder(null);
+        }}
+        onCancel={() => setPendingDeleteFolder(null)}
+      />
+
+      {/* Confirm batch delete */}
+      <ConfirmModal
+        isOpen={Boolean(pendingBatchDelete)}
+        title={`Xóa ${pendingBatchDelete?.ids.length || 0} mục đã chọn?`}
+        message={
+          pendingBatchDelete?.includesFolder
+            ? `Tổng cộng ${pendingBatchDelete.totalCount} tệp/thư mục (bao gồm mục con trong thư mục đã chọn) sẽ bị xóa khỏi dự án.`
+            : `${pendingBatchDelete?.totalCount || 0} tệp đã chọn sẽ bị xóa khỏi dự án.`
+        }
+        confirmText="Xóa đã chọn"
+        cancelText="Hủy bỏ"
+        isDangerous={true}
+        onConfirm={() => {
+          if (pendingBatchDelete) {
+            performDeleteIds(pendingBatchDelete.ids);
+          }
+          setPendingBatchDelete(null);
+          setSelectedIds({});
+          setIsSelectMode(false);
+        }}
+        onCancel={() => setPendingBatchDelete(null)}
+      />
+    </aside>
+  );
+};

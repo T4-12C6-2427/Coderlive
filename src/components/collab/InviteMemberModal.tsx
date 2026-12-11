@@ -79,6 +79,7 @@ interface InviteMemberModalProps {
   project: CollabProject | null;
   currentUserId: string;
   currentUserEmail?: string | null;
+  currentUserSearchHint?: string | null;
   onUpdateInvite: (options: InviteUpdateOptions) => Promise<void>;
   onUpdateJoinCode: (options: JoinCodeUpdateOptions) => Promise<void>;
   onChangeRole: (targetUid: string, role: CollabInviteRole) => Promise<void>;
@@ -90,7 +91,10 @@ interface InviteMemberModalProps {
   onRejectRequest: (request: CollabJoinRequest) => Promise<void>;
   onBlockRequest: (request: CollabJoinRequest) => Promise<void>;
   onUnblockUser: (targetUid: string) => Promise<void>;
-  onSearchUsers: (queryText: string) => Promise<UserSearchResult[]>;
+  onSearchUsers: (
+    queryText: string,
+    options?: { includeSelf?: boolean }
+  ) => Promise<UserSearchResult[]>;
   onSendDirectInvite: (target: UserSearchResult, role: CollabInviteRole) => Promise<void>;
   onRevokeSentInvite: (targetUid: string) => Promise<void>;
   onShowToast?: (message: string, type?: 'success' | 'info' | 'warning' | 'danger') => void;
@@ -163,6 +167,7 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
   project,
   currentUserId,
   currentUserEmail = null,
+  currentUserSearchHint = null,
   onUpdateInvite,
   onUpdateJoinCode,
   onChangeRole,
@@ -202,8 +207,15 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
   const [isSearchingUsers, setIsSearchingUsers] = useState(false);
   const [hasSearchedUsers, setHasSearchedUsers] = useState(false);
   const [userSearchError, setUserSearchError] = useState<string | null>(null);
+  const [userSearchErrorDetail, setUserSearchErrorDetail] = useState<{
+    code?: string;
+    message?: string;
+    indexLink?: string | null;
+  } | null>(null);
   const [searchInviteRoles, setSearchInviteRoles] = useState<Record<string, CollabInviteRole>>({});
   const [inviteSendBusyUid, setInviteSendBusyUid] = useState<string | null>(null);
+  const skipNextSearchDebounceRef = useRef(false);
+  const lastSearchParamsRef = useRef<{ query: string; includeSelf?: boolean }>({ query: '' });
 
   const isOwner = Boolean(project && project.ownerId === currentUserId);
 
@@ -224,18 +236,25 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
       setSearchResults([]);
       setHasSearchedUsers(false);
       setUserSearchError(null);
+      setUserSearchErrorDetail(null);
+      skipNextSearchDebounceRef.current = false;
     }
   }, [isOpen, project?.id]);
 
   // Debounce tìm kiếm người dùng khi đang ở tab "Tìm người dùng"
   useEffect(() => {
     if (!isOpen || !isOwner || activeTab !== 'search') return;
+    if (skipNextSearchDebounceRef.current) {
+      skipNextSearchDebounceRef.current = false;
+      return;
+    }
     const trimmed = userQuery.trim();
     const minLen = trimmed.startsWith('@') ? 3 : 2;
     if (trimmed.length < minLen) {
       setSearchResults([]);
       setHasSearchedUsers(false);
       setUserSearchError(null);
+      setUserSearchErrorDetail(null);
       setIsSearchingUsers(false);
       return;
     }
@@ -243,9 +262,11 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
     let cancelled = false;
     setIsSearchingUsers(true);
     setUserSearchError(null);
+    setUserSearchErrorDetail(null);
+    lastSearchParamsRef.current = { query: trimmed, includeSelf: false };
 
     const timer = setTimeout(() => {
-      onSearchUsers(trimmed)
+      onSearchUsers(trimmed, { includeSelf: false })
         .then((list) => {
           if (!cancelled) {
             setSearchResults(list);
@@ -256,6 +277,13 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
           if (!cancelled) {
             console.error('Lỗi tìm kiếm người dùng:', err);
             setUserSearchError(err?.message || 'Không thể tìm kiếm người dùng lúc này.');
+            setUserSearchErrorDetail({
+              code: typeof err?.code === 'string' ? err.code : undefined,
+              message:
+                typeof err?.firebaseMessage === 'string' ? err.firebaseMessage : undefined,
+              indexLink: typeof err?.indexLink === 'string' ? err.indexLink : null,
+            });
+            setSearchResults([]);
             setHasSearchedUsers(true);
           }
         })
@@ -1434,23 +1462,53 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
     </div>
   );
 
-  const handleManualSearchSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = userQuery.trim();
+  const executeUserSearch = async (queryText: string, includeSelf = false) => {
+    const trimmed = queryText.trim();
     const minLen = trimmed.startsWith('@') ? 3 : 2;
     if (trimmed.length < minLen || isSearchingUsers) return;
     setIsSearchingUsers(true);
     setUserSearchError(null);
+    setUserSearchErrorDetail(null);
+    lastSearchParamsRef.current = { query: trimmed, includeSelf };
     try {
-      const list = await onSearchUsers(trimmed);
+      const list = await onSearchUsers(trimmed, { includeSelf });
       setSearchResults(list);
       setHasSearchedUsers(true);
     } catch (err: any) {
       setUserSearchError(err?.message || 'Không thể tìm kiếm người dùng lúc này.');
+      setUserSearchErrorDetail({
+        code: typeof err?.code === 'string' ? err.code : undefined,
+        message: typeof err?.firebaseMessage === 'string' ? err.firebaseMessage : undefined,
+        indexLink: typeof err?.indexLink === 'string' ? err.indexLink : null,
+      });
+      setSearchResults([]);
       setHasSearchedUsers(true);
     } finally {
       setIsSearchingUsers(false);
     }
+  };
+
+  const handleManualSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeUserSearch(userQuery, false);
+  };
+
+  const handleFindSelfClick = async () => {
+    const ownerProfile = project.memberProfiles?.[currentUserId];
+    const hint = (
+      currentUserSearchHint ||
+      currentUserEmail ||
+      ownerProfile?.name ||
+      ''
+    ).trim();
+    if (hint.length < 2) {
+      setUserSearchError('Tài khoản hiện tại chưa có tên hiển thị hoặc email hợp lệ để tự kiểm tra.');
+      setUserSearchErrorDetail(null);
+      return;
+    }
+    skipNextSearchDebounceRef.current = true;
+    setUserQuery(hint);
+    await executeUserSearch(hint, true);
   };
 
   const renderSearchTab = () => {
@@ -1469,8 +1527,8 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
             Chấp nhận mới vào dự án.
           </p>
 
-          <form onSubmit={handleManualSearchSubmit} className="flex items-center gap-2 pt-1">
-            <div className="relative flex-1 min-w-0">
+          <form onSubmit={handleManualSearchSubmit} className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="relative flex-1 min-w-[200px]">
               <Search
                 className="w-4 h-4 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                 strokeWidth={1.5}
@@ -1495,6 +1553,7 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
                     setSearchResults([]);
                     setHasSearchedUsers(false);
                     setUserSearchError(null);
+                    setUserSearchErrorDetail(null);
                   }}
                   className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted hover:text-primary cursor-pointer"
                 >
@@ -1513,15 +1572,62 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
             >
               Tìm
             </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={isSearchingUsers}
+              onClick={handleFindSelfClick}
+              title="Tự kiểm tra xem hồ sơ của bạn có xuất hiện trong tìm kiếm không"
+              className="min-h-[44px] md:min-h-[36px] px-2.5 flex-shrink-0"
+            >
+              Tìm chính tôi
+            </Button>
           </form>
         </div>
 
         {userSearchError && (
           <div
             role="alert"
-            className="p-2.5 rounded-[var(--radius-sm)] bg-danger-soft border border-[var(--color-danger)]/30 text-danger text-xs"
+            className="p-3 rounded-[var(--radius-sm)] bg-danger-soft border border-[var(--color-danger)]/30 text-danger text-xs space-y-2"
           >
-            {userSearchError}
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <p className="font-medium">{userSearchError}</p>
+                {userSearchErrorDetail && (
+                  <p className="text-[11px] font-mono text-muted break-words">
+                    {userSearchErrorDetail.code ? `[${userSearchErrorDetail.code}] ` : ''}
+                    {userSearchErrorDetail.message || ''}
+                  </p>
+                )}
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={isSearchingUsers || !lastSearchParamsRef.current.query}
+                onClick={() =>
+                  executeUserSearch(
+                    lastSearchParamsRef.current.query || userQuery,
+                    Boolean(lastSearchParamsRef.current.includeSelf)
+                  )
+                }
+                className="flex-shrink-0"
+              >
+                Thử lại
+              </Button>
+            </div>
+            {userSearchErrorDetail?.indexLink && (
+              <a
+                href={userSearchErrorDetail.indexLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-block text-[11px] font-medium text-accent hover:underline break-all"
+              >
+                Mở liên kết tạo Composite Index trên Firebase Console
+              </a>
+            )}
           </div>
         )}
 
@@ -1530,24 +1636,23 @@ export const InviteMemberModal: React.FC<InviteMemberModalProps> = ({
             <Loader2 className="w-5 h-5 animate-spin text-accent" />
             <span className="text-xs">Đang tìm kiếm người dùng...</span>
           </div>
-        ) : !hasSearchedUsers ? (
+        ) : userSearchError ? null : !hasSearchedUsers ? (
           <div className="p-6 rounded-[var(--radius-md)] bg-panel border border-default flex flex-col items-center justify-center text-center space-y-2">
             <div className="w-10 h-10 rounded-[var(--radius-md)] bg-elevated border border-default flex items-center justify-center text-accent">
               <Search className="w-4 h-4" strokeWidth={1.5} />
             </div>
             <p className="text-xs font-medium text-primary">Nhập tối thiểu 2 ký tự để bắt đầu tìm</p>
             <p className="text-[11px] text-muted max-w-sm leading-relaxed">
-              Vì quyền riêng tư, danh sách email không bao giờ được công khai. Chỉ tài khoản bật cho
-              phép tìm kiếm trong Thông tin hồ sơ mới xuất hiện.
+              Vì quyền riêng tư, danh sách email không bao giờ được công khai. Bạn có thể bấm{' '}
+              <strong>Tìm chính tôi</strong> để tự kiểm tra hồ sơ của mình.
             </p>
           </div>
         ) : searchResults.length === 0 ? (
           <div className="p-6 rounded-[var(--radius-md)] bg-panel border border-default flex flex-col items-center justify-center text-center space-y-1.5">
             <p className="text-xs font-semibold text-primary">Không tìm thấy người dùng phù hợp</p>
             <p className="text-[11px] text-secondary max-w-sm leading-relaxed">
-              Kiểm tra lại chính tả, hoặc người đó chưa bật cho phép tìm kiếm trong{' '}
-              <strong>Thông tin hồ sơ → Quyền riêng tư</strong>. Bạn vẫn có thể gửi Liên kết mời
-              hoặc Mã dự án 4 chữ số.
+              Kiểm tra lại chính tả, hoặc người đó đang đặt chế độ chỉ tìm chính xác (`@username` /
+              email) hoặc ẩn tìm kiếm trong <strong>Thông tin hồ sơ → Quyền riêng tư</strong>.
             </p>
           </div>
         ) : (

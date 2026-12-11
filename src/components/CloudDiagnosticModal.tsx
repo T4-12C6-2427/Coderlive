@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Cloud,
@@ -8,24 +8,43 @@ import {
   RefreshCw,
   Copy,
   Check,
+  UserPlus,
+  ExternalLink,
+  Search,
 } from 'lucide-react';
 import { runCloudDiagnostic, CloudDiagnosticResult } from '../lib/cloudHealth';
+import {
+  runInviteDiagnostics,
+  InviteDiagnosticReport,
+} from '../lib/inviteDiagnostics';
 import { useAuth } from '../contexts/AuthContext';
-import { getUserDiagnosticLabel } from '../lib/usernameAuth';
+import { getAccountIdentity, getMaskedUserDiagnosticLabel } from '../lib/usernameAuth';
+import { CollabProject } from '../types';
 
 interface CloudDiagnosticModalProps {
   isOpen: boolean;
   onClose: () => void;
+  activeCollabProject?: CollabProject | null;
+  ownedCollabProjects?: CollabProject[];
 }
 
 export const CloudDiagnosticModal: React.FC<CloudDiagnosticModalProps> = ({
   isOpen,
   onClose,
+  activeCollabProject = null,
+  ownedCollabProjects = [],
 }) => {
   const { currentUser } = useAuth();
   const [isRunning, setIsRunning] = useState(false);
   const [result, setResult] = useState<CloudDiagnosticResult | null>(null);
   const [isCopied, setIsCopied] = useState(false);
+
+  // Stage 0: Kiểm tra mời thành viên
+  const [testJoinCode, setTestJoinCode] = useState('');
+  const [testSearchQuery, setTestSearchQuery] = useState('');
+  const [isRunningInviteDiag, setIsRunningInviteDiag] = useState(false);
+  const [inviteReport, setInviteReport] = useState<InviteDiagnosticReport | null>(null);
+  const [isInviteReportCopied, setIsInviteReportCopied] = useState(false);
 
   const executeDiagnostic = async () => {
     setIsRunning(true);
@@ -39,18 +58,63 @@ export const CloudDiagnosticModal: React.FC<CloudDiagnosticModalProps> = ({
     }
   };
 
+  const executeInviteDiagnostic = async (overrideSearchQuery?: string) => {
+    setIsRunningInviteDiag(true);
+    setIsInviteReportCopied(false);
+    try {
+      const report = await runInviteDiagnostics({
+        currentUser,
+        activeCollabProject,
+        ownedCollabProjects,
+        testJoinCode,
+        testSearchQuery:
+          overrideSearchQuery !== undefined ? overrideSearchQuery : testSearchQuery,
+      });
+      setInviteReport(report);
+    } catch (err) {
+      console.error('[Invite:diag] Lỗi khi chạy kiểm tra mời thành viên:', err);
+    } finally {
+      setIsRunningInviteDiag(false);
+    }
+  };
+
+  const handleTestFindMyself = () => {
+    if (!currentUser) {
+      executeInviteDiagnostic('');
+      return;
+    }
+    const identity = getAccountIdentity(currentUser);
+    const selfQuery = identity.username
+      ? `@${identity.username}`
+      : (identity.displayLabel || '').trim();
+    setTestSearchQuery(selfQuery);
+    executeInviteDiagnostic(selfQuery);
+  };
+
   useEffect(() => {
     if (isOpen) {
       executeDiagnostic();
       setIsCopied(false);
+      setIsInviteReportCopied(false);
     }
   }, [isOpen, currentUser]);
 
   const handleCopyReport = () => {
     if (!result?.reportText) return;
-    navigator.clipboard.writeText(result.reportText).then(() => {
+    const combinedReport = inviteReport
+      ? `${result.reportText}\n\n${inviteReport.reportText}`
+      : result.reportText;
+    navigator.clipboard.writeText(combinedReport).then(() => {
       setIsCopied(true);
       setTimeout(() => setIsCopied(false), 2500);
+    });
+  };
+
+  const handleCopyInviteReport = () => {
+    if (!inviteReport?.reportText) return;
+    navigator.clipboard.writeText(inviteReport.reportText).then(() => {
+      setIsInviteReportCopied(true);
+      setTimeout(() => setIsInviteReportCopied(false), 2500);
     });
   };
 
@@ -81,7 +145,7 @@ export const CloudDiagnosticModal: React.FC<CloudDiagnosticModalProps> = ({
                 <span>Kiểm tra kết nối đám mây</span>
                 {result && (
                   <span
-                    className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
+                    className={`text-[11px] font-medium px-2 py-0.5 rounded-[var(--radius-sm)] ${
                       result.overallStatus === 'healthy'
                         ? 'bg-success-soft text-success border border-success/30'
                         : result.overallStatus === 'warning'
@@ -98,7 +162,7 @@ export const CloudDiagnosticModal: React.FC<CloudDiagnosticModalProps> = ({
                 )}
               </h3>
               <p className="text-xs text-secondary mt-0.5">
-                Chẩn đoán Firebase Auth, Firestore, Realtime Database và tên miền
+                Chẩn đoán Firebase Auth, Firestore, Realtime Database và mời thành viên
               </p>
             </div>
           </div>
@@ -133,7 +197,7 @@ export const CloudDiagnosticModal: React.FC<CloudDiagnosticModalProps> = ({
               <div className="col-span-2 sm:col-span-1">
                 <span className="text-[10px] text-muted block uppercase font-mono">Tài khoản</span>
                 <span className="font-semibold text-primary truncate block font-mono">
-                  {currentUser ? getUserDiagnosticLabel(currentUser) : 'Khách (Guest)'}
+                  {currentUser ? getMaskedUserDiagnosticLabel(currentUser) : 'Khách (Guest)'}
                 </span>
               </div>
             </div>
@@ -175,7 +239,7 @@ export const CloudDiagnosticModal: React.FC<CloudDiagnosticModalProps> = ({
                           {chk.name}
                         </span>
                         <span
-                          className={`text-[10px] font-mono font-medium px-1.5 py-0.2 rounded ${
+                          className={`text-[10px] font-mono font-medium px-1.5 py-0.5 rounded-[var(--radius-xs)] ${
                             chk.status === 'success'
                               ? 'text-success bg-success-soft'
                               : chk.status === 'warning'
@@ -201,6 +265,217 @@ export const CloudDiagnosticModal: React.FC<CloudDiagnosticModalProps> = ({
                   </div>
                 </div>
               ))
+            )}
+          </div>
+
+          {/* Stage 0: Kiểm tra mời thành viên (7 bước a -> g) */}
+          <div className="p-3.5 rounded-[var(--radius-md)] bg-panel border border-default space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="p-1.5 rounded-[var(--radius-xs)] bg-accent-soft text-accent flex-shrink-0">
+                  <UserPlus className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h4 className="text-xs font-bold text-primary">Kiểm tra mời thành viên</h4>
+                  <p className="text-[11px] text-muted">
+                    Chẩn đoán mã 4 số, listener chủ dự án, tìm kiếm người dùng &amp; Firestore Rules (ghi log [Invite:a..g])
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {inviteReport && (
+                  <button
+                    type="button"
+                    onClick={handleCopyInviteReport}
+                    className="touch-target-h px-2.5 py-1 rounded-[var(--radius-sm)] text-[11px] font-medium text-primary bg-elevated hover:bg-[var(--border-subtle)] border border-default transition-colors flex items-center gap-1 cursor-pointer"
+                  >
+                    {isInviteReportCopied ? (
+                      <>
+                        <Check className="w-3 h-3 text-success" />
+                        <span className="text-success">Đã sao chép</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-muted" />
+                        <span>Sao chép báo cáo</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => executeInviteDiagnostic()}
+                  disabled={isRunningInviteDiag}
+                  className="touch-target-h px-3 py-1 rounded-[var(--radius-sm)] text-xs font-semibold text-accent-on bg-accent hover:bg-[var(--accent-hover)] transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRunningInviteDiag ? 'animate-spin' : ''}`} />
+                  <span>{isRunningInviteDiag ? 'Đang kiểm tra...' : 'Kiểm tra mời thành viên'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Optional diagnostic test inputs */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div>
+                <label
+                  htmlFor="diag-join-code-input"
+                  className="block text-[11px] font-medium text-secondary mb-1"
+                >
+                  Mã 4 số thử đọc (bước d)
+                </label>
+                <input
+                  id="diag-join-code-input"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={testJoinCode}
+                  onChange={(e) => setTestJoinCode(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="Để trống = mã dự án / 0000"
+                  className="w-full h-8 px-2.5 text-xs font-mono bg-input border border-default rounded-[var(--radius-sm)] text-primary placeholder-muted outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-base)]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="diag-search-query-input"
+                  className="block text-[11px] font-medium text-secondary mb-1"
+                >
+                  Từ khóa tìm kiếm thử (bước f)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="diag-search-query-input"
+                    type="text"
+                    value={testSearchQuery}
+                    onChange={(e) => setTestSearchQuery(e.target.value)}
+                    placeholder="Tên, @username hoặc email..."
+                    className="flex-1 min-w-0 h-8 px-2.5 text-xs bg-input border border-default rounded-[var(--radius-sm)] text-primary placeholder-muted outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-base)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleTestFindMyself}
+                    disabled={isRunningInviteDiag}
+                    className="h-8 px-2.5 rounded-[var(--radius-sm)] text-[11px] font-medium text-secondary hover:text-primary bg-elevated hover:bg-[var(--border-subtle)] border border-default transition-colors flex items-center gap-1 flex-shrink-0 cursor-pointer disabled:opacity-50"
+                    title="Chạy kiểm tra tìm kiếm bằng chính tài khoản hiện tại"
+                  >
+                    <Search className="w-3 h-3 text-accent" />
+                    <span>Tìm chính tôi</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Invite diagnostic steps output */}
+            {inviteReport && (
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between text-[11px] text-muted border-b border-subtle pb-1.5">
+                  <span>
+                    Kết quả kiểm tra lúc {inviteReport.timestamp} ({inviteReport.steps.filter((s) => s.passed).length}/{inviteReport.steps.length} bước đạt)
+                  </span>
+                  <span className={inviteReport.overallPassed ? 'text-success font-semibold' : 'text-danger font-semibold'}>
+                    {inviteReport.overallPassed ? '✓ Đạt toàn bộ' : '✗ Phát hiện lỗi'}
+                  </span>
+                </div>
+
+                {inviteReport.steps.map((st) => (
+                  <div
+                    key={st.id}
+                    className={`p-2.5 rounded-[var(--radius-sm)] border ${
+                      st.passed
+                        ? 'bg-success-soft/15 border-success/30'
+                        : 'bg-danger-soft/15 border-danger/30'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      {st.passed ? (
+                        <CheckCircle2 className="w-4 h-4 text-success flex-shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="w-4 h-4 text-danger flex-shrink-0 mt-0.5" />
+                      )}
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-primary">{st.title}</span>
+                          <span
+                            className={`text-[10px] font-mono font-semibold flex-shrink-0 ${
+                              st.passed ? 'text-success' : 'text-danger'
+                            }`}
+                          >
+                            {st.passed ? '✓' : '✗'}
+                          </span>
+                        </div>
+
+                        <p className="text-xs text-secondary leading-relaxed">{st.summary}</p>
+
+                        {(st.errorCode || st.errorMessage) && (
+                          <div className="text-[11px] font-mono text-muted break-words bg-elevated/60 px-2 py-1 rounded-[var(--radius-xs)] border border-subtle">
+                            {st.errorCode && <span className="text-danger font-semibold">[{st.errorCode}] </span>}
+                            {st.errorMessage}
+                          </div>
+                        )}
+
+                        {st.indexLink && (
+                          <a
+                            href={st.indexLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline font-medium break-all"
+                          >
+                            <ExternalLink className="w-3 h-3 flex-shrink-0" />
+                            <span>Mở liên kết tạo Firestore Index</span>
+                          </a>
+                        )}
+
+                        {st.subItems && st.subItems.length > 0 ? (
+                          <div className="mt-1.5 space-y-1.5 pl-1 border-l-2 border-subtle">
+                            {st.subItems.map((sub, idx) => (
+                              <div key={`${st.id}_sub_${idx}`} className="pl-2 text-[11px] space-y-0.5">
+                                <div className="flex items-start gap-1.5">
+                                  <span className={sub.passed ? 'text-success font-bold' : 'text-danger font-bold'}>
+                                    {sub.passed ? '✓' : '✗'}
+                                  </span>
+                                  <div className="min-w-0 flex-1">
+                                    <span className="font-medium text-primary">{sub.label}: </span>
+                                    <span className="text-secondary">{sub.detail}</span>
+                                  </div>
+                                </div>
+                                {(sub.errorCode || sub.errorMessage) && (
+                                  <div className="text-[10px] font-mono text-muted break-words pl-4">
+                                    {sub.errorCode ? `[${sub.errorCode}] ` : ''}
+                                    {sub.errorMessage}
+                                  </div>
+                                )}
+                                {sub.indexLink && (
+                                  <a
+                                    href={sub.indexLink}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-[10px] text-accent hover:underline pl-4"
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>Tạo Index cho truy vấn này</span>
+                                  </a>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          st.details.length > 0 && (
+                            <ul className="text-[11px] font-mono text-muted space-y-0.5 pt-0.5">
+                              {st.details.map((line, i) => (
+                                <li key={`${st.id}_d_${i}`} className="break-words">
+                                  • {line}
+                                </li>
+                              ))}
+                            </ul>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </div>

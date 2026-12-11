@@ -20,6 +20,7 @@ import {
   ChevronUp,
   Lock,
   Send,
+  RefreshCw,
 } from 'lucide-react';
 import { getVietnameseAuthErrorMessage, useAuth } from '../contexts/AuthContext';
 import {
@@ -29,10 +30,13 @@ import {
 } from '../lib/usernameAuth';
 import {
   DEFAULT_USER_PRIVACY_SETTINGS,
+  DiscoveryBackfillStatus,
+  ensureUserDocument,
+  getDiscoveryBackfillStatus,
   getUserPrivacySettings,
   updateUserPrivacySettings,
 } from '../services/userService';
-import { UserPrivacySettings } from '../types';
+import { SearchVisibility, UserPrivacySettings } from '../types';
 import { Switch } from './ui/Controls';
 
 interface ProfileModalProps {
@@ -47,6 +51,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
     linkGoogleAccount,
     unlinkGoogleAccount,
     changeUserPassword,
+    reloadCurrentUser,
   } = useAuth();
 
   const [displayName, setDisplayName] = useState(currentUser?.displayName || '');
@@ -82,9 +87,16 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const [discoveryStatus, setDiscoveryStatus] = useState<DiscoveryBackfillStatus | null>(null);
   const [isSendingVerificationEmail, setIsSendingVerificationEmail] = useState(false);
+  const [isCheckingVerification, setIsCheckingVerification] = useState(false);
 
-  const isBusy = isSavingName || isLinkingGoogle || isChangingPassword || isSavingPrivacy;
+  const isBusy =
+    isSavingName ||
+    isLinkingGoogle ||
+    isChangingPassword ||
+    isSavingPrivacy ||
+    isCheckingVerification;
 
   useEffect(() => {
     if (isOpen && currentUser) {
@@ -106,10 +118,25 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
 
       let cancelled = false;
       setIsLoadingPrivacy(true);
-      getUserPrivacySettings(currentUser.uid)
-        .then((loaded) => {
-          if (!cancelled) {
-            setPrivacySettings(loaded);
+      Promise.all([
+        getUserPrivacySettings(currentUser.uid),
+        getDiscoveryBackfillStatus(currentUser),
+      ])
+        .then(async ([loaded, status]) => {
+          if (cancelled) return;
+          setPrivacySettings(loaded);
+          if (!status.publicProfileExists) {
+            await ensureUserDocument(currentUser).catch(() => {});
+            const [reloadedSettings, reloadedStatus] = await Promise.all([
+              getUserPrivacySettings(currentUser.uid),
+              getDiscoveryBackfillStatus(currentUser),
+            ]);
+            if (!cancelled) {
+              setPrivacySettings(reloadedSettings);
+              setDiscoveryStatus(reloadedStatus);
+            }
+          } else {
+            setDiscoveryStatus(status);
           }
         })
         .finally(() => {
@@ -277,6 +304,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
     try {
       const saved = await updateUserPrivacySettings(currentUser, next);
       setPrivacySettings(saved);
+      const nextStatus = await getDiscoveryBackfillStatus(currentUser).catch(() => null);
+      if (nextStatus) setDiscoveryStatus(nextStatus);
       setPrivacyFeedback({
         type: 'success',
         message: 'Đã lưu cài đặt quyền riêng tư.',
@@ -292,6 +321,15 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
     }
   };
 
+  const handleSearchVisibilityChange = (vis: SearchVisibility) => {
+    const hasEmail = Boolean(getVerifiedPublicEmail(currentUser));
+    handlePrivacyToggle({
+      searchVisibility: vis,
+      allowProfileSearch: vis !== 'off',
+      allowEmailSearch: vis !== 'off' && hasEmail,
+    });
+  };
+
   const handleSendVerificationEmail = async () => {
     if (!currentUser || isSendingVerificationEmail) return;
     setPrivacyFeedback(null);
@@ -300,7 +338,8 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
       await sendEmailVerification(currentUser);
       setPrivacyFeedback({
         type: 'success',
-        message: 'Đã gửi email xác minh. Sau khi bấm vào liên kết trong hộp thư, hãy tải lại trang để kích hoạt.',
+        message:
+          'Đã gửi email xác minh. Sau khi bấm liên kết trong hộp thư, hãy nhấn nút "Tôi đã xác minh" bên dưới.',
       });
     } catch (err: any) {
       setPrivacyFeedback({
@@ -309,6 +348,42 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
       });
     } finally {
       setIsSendingVerificationEmail(false);
+    }
+  };
+
+  const handleCheckEmailVerification = async () => {
+    if (!currentUser || isCheckingVerification) return;
+    setPrivacyFeedback(null);
+    setIsCheckingVerification(true);
+    try {
+      const refreshed = await reloadCurrentUser();
+      const verified = refreshed ? getVerifiedPublicEmail(refreshed) : null;
+      if (refreshed && verified) {
+        const nextSaved = await updateUserPrivacySettings(refreshed, {
+          ...privacySettings,
+          allowEmailSearch: privacySettings.searchVisibility !== 'off',
+        });
+        setPrivacySettings(nextSaved);
+        const nextStatus = await getDiscoveryBackfillStatus(refreshed).catch(() => null);
+        if (nextStatus) setDiscoveryStatus(nextStatus);
+        setPrivacyFeedback({
+          type: 'success',
+          message: `Đã xác minh email (${verified}) và đồng bộ bảng tra cứu tìm kiếm!`,
+        });
+      } else {
+        setPrivacyFeedback({
+          type: 'error',
+          message:
+            'Email vẫn chưa được xác minh trên Firebase Auth. Vui lòng mở hộp thư, bấm vào liên kết xác nhận rồi thử lại.',
+        });
+      }
+    } catch (err: any) {
+      setPrivacyFeedback({
+        type: 'error',
+        message: err?.message || 'Không thể kiểm tra trạng thái xác minh lúc này.',
+      });
+    } finally {
+      setIsCheckingVerification(false);
     }
   };
 
@@ -724,85 +799,150 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
               )}
             </div>
 
-            <div className="space-y-2.5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0 space-y-0.5">
-                  <p className="text-xs font-medium text-primary">
-                    Cho phép người khác tìm thấy tôi khi mời vào dự án
-                  </p>
-                  <p className="text-[11px] text-muted leading-snug">
-                    Hiển thị tên hiển thị{identity.username ? ` và @${identity.username}` : ''} trong kết quả tìm kiếm mời thành viên.
-                  </p>
-                </div>
-                <Switch
-                  size="sm"
-                  ariaLabel="Cho phép người khác tìm thấy tôi khi mời vào dự án"
-                  checked={privacySettings.allowProfileSearch}
-                  disabled={isBusy || isLoadingPrivacy}
-                  onChange={(checked) => handlePrivacyToggle({ allowProfileSearch: checked })}
-                />
-              </div>
-
-              <div className="pt-2 border-t border-subtle flex items-start justify-between gap-3">
-                <div className="min-w-0 space-y-0.5">
-                  <p className="text-xs font-medium text-primary">
-                    Cho phép tìm qua email đã xác minh
-                  </p>
-                  {verifiedPublicEmail ? (
-                    <p className="text-[11px] text-muted leading-snug">
-                      Chỉ khớp khi người mời nhập chính xác địa chỉ <span className="font-mono text-secondary">{verifiedPublicEmail}</span>. Không bao giờ công khai danh sách email.
-                    </p>
-                  ) : identity.publicEmail ? (
-                    <div className="space-y-1.5">
-                      <p className="text-[11px] text-muted leading-snug">
-                        Email <span className="font-mono text-secondary">{identity.publicEmail}</span> chưa được xác minh nên tính năng này đang tắt.
-                      </p>
-                      <button
-                        type="button"
-                        disabled={isSendingVerificationEmail || isBusy}
-                        onClick={handleSendVerificationEmail}
-                        className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-accent hover:underline cursor-pointer disabled:opacity-50"
+            {/* Khả năng tìm kiếm hồ sơ: 3 tùy chọn */}
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-primary">Khả năng tìm kiếm hồ sơ</p>
+              <div className="space-y-1.5" role="radiogroup" aria-label="Khả năng tìm kiếm hồ sơ">
+                {(
+                  [
+                    {
+                      value: 'everyone' as const,
+                      title: 'Mọi người',
+                      desc: `Tìm thấy qua tên hiển thị${identity.username ? `, @${identity.username}` : ''} hoặc email đã xác minh.`,
+                    },
+                    {
+                      value: 'exact' as const,
+                      title: 'Chỉ tìm chính xác (Mặc định)',
+                      desc: `Chỉ tìm thấy khi nhập ${identity.username ? `@${identity.username} hoặc ` : ''}email đã xác minh.`,
+                    },
+                    {
+                      value: 'off' as const,
+                      title: 'Ẩn khỏi tìm kiếm',
+                      desc: 'Không xuất hiện trong kết quả tìm kiếm mời thành viên.',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = privacySettings.searchVisibility === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={isBusy || isLoadingPrivacy}
+                      onClick={() => handleSearchVisibilityChange(opt.value)}
+                      className={`w-full text-left p-2.5 rounded-[var(--radius-sm)] border transition-colors cursor-pointer disabled:opacity-60 flex items-start gap-2.5 ${
+                        active
+                          ? 'bg-accent-soft border-[var(--accent-base)] text-primary'
+                          : 'bg-elevated border-default text-secondary hover:border-[var(--border-strong)]'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`mt-0.5 w-3.5 h-3.5 rounded-full border flex items-center justify-center flex-shrink-0 ${
+                          active ? 'border-[var(--accent-base)]' : 'border-[var(--border-strong)]'
+                        }`}
                       >
-                        {isSendingVerificationEmail ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Send className="w-3 h-3" />
-                        )}
-                        <span>Gửi email xác minh</span>
-                      </button>
-                    </div>
-                  ) : (
-                    <p className="text-[11px] text-muted leading-snug">
-                      Chỉ khả dụng khi bạn liên kết tài khoản Google hoặc đăng ký bằng email đã xác minh.
-                    </p>
-                  )}
-                </div>
-                <Switch
-                  size="sm"
-                  ariaLabel="Cho phép tìm qua email đã xác minh"
-                  checked={Boolean(verifiedPublicEmail && privacySettings.allowEmailSearch)}
-                  disabled={!verifiedPublicEmail || isBusy || isLoadingPrivacy}
-                  onChange={(checked) => handlePrivacyToggle({ allowEmailSearch: checked })}
-                />
+                        {active && <span className="w-1.5 h-1.5 rounded-full bg-accent" />}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-primary">{opt.title}</p>
+                        <p className="text-[11px] text-muted leading-snug mt-0.5">{opt.desc}</p>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
 
-              <div className="pt-2 border-t border-subtle flex items-start justify-between gap-3">
-                <div className="min-w-0 space-y-0.5">
-                  <p className="text-xs font-medium text-primary">
-                    Cho phép nhận lời mời tham gia dự án nhóm
+              {/* Trạng thái định danh thực tế */}
+              <div className="p-2.5 rounded-[var(--radius-sm)] bg-elevated border border-default space-y-1">
+                <p className="text-[11px] text-secondary leading-relaxed">
+                  <strong className="text-primary">Bạn có thể được tìm thấy bằng:</strong>{' '}
+                  {(() => {
+                    if (privacySettings.searchVisibility === 'off') {
+                      return 'Đang ẩn khỏi tìm kiếm (chỉ vào dự án qua liên kết hoặc mã 4 chữ số).';
+                    }
+                    const methods: string[] = [];
+                    if (privacySettings.searchVisibility === 'everyone') {
+                      methods.push(`Tên hiển thị "${identity.displayLabel}"`);
+                    }
+                    if (identity.username) {
+                      methods.push(`@${identity.username}`);
+                    }
+                    if (verifiedPublicEmail && privacySettings.allowEmailSearch) {
+                      methods.push(`Email đã xác minh (${verifiedPublicEmail})`);
+                    }
+                    return methods.length > 0
+                      ? methods.join(' · ')
+                      : 'Chưa có định danh tìm kiếm khả dụng (hãy xác minh email hoặc chọn "Mọi người").';
+                  })()}
+                </p>
+                {discoveryStatus && (
+                  <p className="text-[10px] text-muted">
+                    Hồ sơ tìm kiếm: {discoveryStatus.publicProfileExists ? 'Đã đồng bộ' : 'Đang đồng bộ'}
+                    {verifiedPublicEmail
+                      ? ` · Tra cứu email: ${discoveryStatus.emailLookupSynced ? 'Sẵn sàng' : 'Chưa kích hoạt'}`
+                      : ''}
                   </p>
-                  <p className="text-[11px] text-muted leading-snug">
-                    Mọi lời mời luôn chờ bạn bấm Chấp nhận hoặc Từ chối trước khi tham gia.
-                  </p>
-                </div>
-                <Switch
-                  size="sm"
-                  ariaLabel="Cho phép nhận lời mời tham gia dự án nhóm"
-                  checked={privacySettings.acceptDirectInvites}
-                  disabled={isBusy || isLoadingPrivacy}
-                  onChange={(checked) => handlePrivacyToggle({ acceptDirectInvites: checked })}
-                />
+                )}
               </div>
+            </div>
+
+            {/* Trạng thái xác minh email cho tìm kiếm */}
+            {identity.publicEmail && !verifiedPublicEmail && (
+              <div className="pt-2 border-t border-subtle space-y-2">
+                <p className="text-[11px] text-muted leading-snug">
+                  Email <span className="font-mono text-secondary">{identity.publicEmail}</span> chưa
+                  được xác minh nên người khác chưa thể tìm bạn bằng email.
+                </p>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={isSendingVerificationEmail || isBusy}
+                    onClick={handleSendVerificationEmail}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-accent hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    {isSendingVerificationEmail ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Send className="w-3 h-3" />
+                    )}
+                    <span>Gửi email xác minh</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isCheckingVerification || isBusy}
+                    onClick={handleCheckEmailVerification}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-primary hover:text-accent hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    {isCheckingVerification ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3 h-3" />
+                    )}
+                    <span>Tôi đã xác minh</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-subtle flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs font-medium text-primary">
+                  Cho phép nhận lời mời tham gia dự án nhóm
+                </p>
+                <p className="text-[11px] text-muted leading-snug">
+                  Mọi lời mời luôn chờ bạn bấm Chấp nhận hoặc Từ chối trước khi tham gia.
+                </p>
+              </div>
+              <Switch
+                size="sm"
+                ariaLabel="Cho phép nhận lời mời tham gia dự án nhóm"
+                checked={privacySettings.acceptDirectInvites}
+                disabled={isBusy || isLoadingPrivacy}
+                onChange={(checked) => handlePrivacyToggle({ acceptDirectInvites: checked })}
+              />
             </div>
 
             {privacyFeedback && (

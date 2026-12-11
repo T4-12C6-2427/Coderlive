@@ -14,7 +14,7 @@ import {
 } from './firebase';
 import { getActiveCollabSessionMetrics } from './CollabProvider';
 import { User } from 'firebase/auth';
-import { getUserDiagnosticLabel } from './usernameAuth';
+import { getMaskedUserDiagnosticLabel } from './usernameAuth';
 
 export interface CloudCheckItem {
   id: string;
@@ -413,7 +413,7 @@ export async function runCloudDiagnostic(currentUser: User | null): Promise<Clou
     `Firebase Project ID: ${projectId}`,
     `Firestore Database ID: ${databaseId}`,
     `Realtime Database URL: ${configuredRtdbUrl || '(chưa cấu hình)'}`,
-    `Trạng thái người dùng: ${currentUser ? `Đã đăng nhập (${getUserDiagnosticLabel(currentUser)})` : 'Khách (Guest)'}`,
+    `Trạng thái người dùng: ${currentUser ? `Đã đăng nhập (${getMaskedUserDiagnosticLabel(currentUser)})` : 'Khách (Guest)'}`,
     `Đánh giá chung: ${overallStatus === 'healthy' ? '✓ TẤT CẢ HOẠT ĐỘNG TỐT' : overallStatus === 'warning' ? '⚠ CẦN LƯU Ý' : '✗ CÓ LỖI CẦN CẤU HÌNH'}`,
     '',
     'CHI TIẾT KIỂM TRA:',

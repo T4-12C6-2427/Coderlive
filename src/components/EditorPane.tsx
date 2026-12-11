@@ -7,7 +7,7 @@ import { Decoration, DecorationSet, EditorView, keymap } from '@codemirror/view'
 import { Prec, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { yCollab, ySyncAnnotation, ySyncFacet, yUndoManagerKeymap } from 'y-codemirror.next';
 import * as Y from 'yjs';
-import { AlignLeft, Eye, Loader2, Lock, Maximize2, MessageSquare, Minimize2, Plus, Redo2, Undo2, X } from 'lucide-react';
+import { AlignLeft, Eye, FolderOpen, FolderTree, Loader2, Lock, Maximize2, MessageSquare, Minimize2, PanelLeftOpen, Plus, Redo2, Undo2, X } from 'lucide-react';
 import {
   ThemeMode,
   EditorTab,
@@ -15,10 +15,15 @@ import {
   PresenceUser,
   RemoteInsertFlash,
   CollabLineComment,
+  VfsNodeType,
+  VfsWorkspaceState,
 } from '../types';
 import { useTheme } from '../contexts/ThemeContext';
 import { useIsMobile, useIsTouch } from '../hooks/useViewport';
 import { getHiddenLanguages } from '../lib/editorWorkspaceUtils';
+import { getFileLanguageFromName, getNodePath } from '../lib/vfsUtils';
+import { getYTextNameForVfsFile } from '../lib/collabYjsHelpers';
+import { FileExplorer, ImportedVfsFileItem } from './FileExplorer';
 import {
   addInsertFlashesEffect,
   createCollabPresenceExtension,
@@ -235,6 +240,8 @@ interface EditorPaneProps {
   collabYDoc?: Y.Doc | null;
   collabSyncReady?: boolean;
   collabUndoManagers?: Record<EditorTab, Y.UndoManager> | null;
+  getCollabFileYText?: (fileId: string) => Y.Text | null;
+  getCollabFileUndoManager?: (fileId: string) => Y.UndoManager | null;
   collabAwareness?: any;
   // Stage 3 Presence & Follow bindings
   onlineUsers?: PresenceUser[];
@@ -244,7 +251,7 @@ interface EditorPaneProps {
   followingUser?: PresenceUser | null;
   onStopFollowing?: () => void;
   jumpTarget?: { uid: string; tab: EditorTab; nonce: number } | null;
-  cursorJumpTarget?: { tab: EditorTab; line: number; col?: number; nonce: number } | null;
+  cursorJumpTarget?: { tab: EditorTab; filePath?: string | null; line: number; col?: number; nonce: number } | null;
   appliedHighlightTarget?: {
     tab: EditorTab;
     ranges: Array<{ fromLine: number; toLine: number }>;
@@ -269,6 +276,31 @@ interface EditorPaneProps {
   onToggleResolveLineComment?: (commentId: string, nextResolved: boolean) => Promise<void>;
   onDeleteLineComment?: (commentId: string) => Promise<void>;
   onInterceptUndo?: () => boolean;
+  // Virtual File System props
+  isVfsMode?: boolean;
+  vfsState?: VfsWorkspaceState;
+  isExplorerOpen?: boolean;
+  onToggleExplorer?: () => void;
+  onVfsSelectFile?: (fileId: string) => void;
+  onVfsCloseOpenFile?: (fileId: string) => void;
+  onVfsCodeChange?: (fileId: string, content: string) => void;
+  onVfsToggleFolder?: (folderId: string) => void;
+  onVfsCreateNode?: (
+    parentId: string | null,
+    type: VfsNodeType,
+    name: string
+  ) => { ok: boolean; error?: string; id?: string };
+  onVfsRenameNode?: (nodeId: string, newName: string) => { ok: boolean; error?: string };
+  onVfsMoveNode?: (nodeId: string, targetParentId: string | null) => { ok: boolean; error?: string };
+  onVfsDeleteNode?: (nodeId: string) => void;
+  onVfsDeleteNodes?: (nodeIds: string[]) => void;
+  onVfsImportFiles?: (
+    files: ImportedVfsFileItem[],
+    targetParentId: string | null
+  ) => { ok: boolean; count: number; error?: string };
+  onVfsResetSample?: () => void;
+  onVfsExportZip?: () => void;
+  isExportingZip?: boolean;
 }
 
 export const EditorPane: React.FC<EditorPaneProps> = ({
@@ -296,6 +328,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   collabYDoc = null,
   collabSyncReady = false,
   collabUndoManagers = null,
+  getCollabFileYText,
+  getCollabFileUndoManager,
   remoteSessions: remoteSessionsProp,
   currentUserId = '',
   followingUid = null,
@@ -317,6 +351,23 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onToggleResolveLineComment,
   onDeleteLineComment,
   onInterceptUndo,
+  isVfsMode = false,
+  vfsState,
+  isExplorerOpen = false,
+  onToggleExplorer,
+  onVfsSelectFile,
+  onVfsCloseOpenFile,
+  onVfsCodeChange,
+  onVfsToggleFolder,
+  onVfsCreateNode,
+  onVfsRenameNode,
+  onVfsMoveNode,
+  onVfsDeleteNode,
+  onVfsDeleteNodes,
+  onVfsImportFiles,
+  onVfsResetSample,
+  onVfsExportZip,
+  isExportingZip = false,
 }) => {
   const onInterceptUndoRef = useRef(onInterceptUndo);
   onInterceptUndoRef.current = onInterceptUndo;
@@ -526,15 +577,54 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const cssExtensions = useMemo(() => [css()], []);
   const jsExtensions = useMemo(() => [javascript({ jsx: false, typescript: false })], []);
 
+  const useVfsEditor = Boolean(isVfsMode && vfsState);
+  const activeVfsNode = useMemo(() => {
+    if (!useVfsEditor || !vfsState?.activeFileId) return null;
+    const node = vfsState.nodes[vfsState.activeFileId];
+    return node && node.type === 'file' ? node : null;
+  }, [useVfsEditor, vfsState]);
+  const activeVfsFileId = activeVfsNode?.id || null;
+
+  const activeVfsPath = useMemo(() => {
+    if (!useVfsEditor || !vfsState || !activeVfsNode) return null;
+    return getNodePath(vfsState.nodes, activeVfsNode.id);
+  }, [useVfsEditor, vfsState, activeVfsNode]);
+
+  const activeVfsLanguage = useMemo(() => {
+    if (!activeVfsNode) return 'html';
+    return getFileLanguageFromName(activeVfsNode.name);
+  }, [activeVfsNode]);
+
+  const syntaxLanguageMode: 'html' | 'css' | 'js' | 'plain' = useMemo(() => {
+    if (useVfsEditor) {
+      if (activeVfsLanguage === 'css') return 'css';
+      if (activeVfsLanguage === 'js' || activeVfsLanguage === 'json') return 'js';
+      if (activeVfsLanguage === 'md' || activeVfsLanguage === 'txt') return 'plain';
+      return 'html';
+    }
+    return activeTab;
+  }, [useVfsEditor, activeVfsLanguage, activeTab]);
+
   const activeCollabYText = useMemo(() => {
     if (!isCollabEditorReady || !collabYDoc) return null;
+    if (useVfsEditor) {
+      if (!activeVfsFileId) return null;
+      return getCollabFileYText
+        ? getCollabFileYText(activeVfsFileId)
+        : collabYDoc.getText(getYTextNameForVfsFile(activeVfsFileId));
+    }
     return collabYDoc.getText(activeTab);
-  }, [isCollabEditorReady, collabYDoc, activeTab]);
+  }, [isCollabEditorReady, collabYDoc, useVfsEditor, activeVfsFileId, getCollabFileYText, activeTab]);
 
   const activeCollabUndoManager = useMemo(() => {
-    if (!isCollabEditorReady || !collabUndoManagers) return null;
+    if (!isCollabEditorReady) return null;
+    if (useVfsEditor) {
+      if (!activeVfsFileId || !getCollabFileUndoManager) return null;
+      return getCollabFileUndoManager(activeVfsFileId);
+    }
+    if (!collabUndoManagers) return null;
     return collabUndoManagers[activeTab] || null;
-  }, [isCollabEditorReady, collabUndoManagers, activeTab]);
+  }, [isCollabEditorReady, useVfsEditor, activeVfsFileId, getCollabFileUndoManager, collabUndoManagers, activeTab]);
 
   // Truyền null thay vì awareness để tắt con trỏ mặc định của y-codemirror.next, dùng extension tùy biến Stage 3
   const collabExtension = useMemo(() => {
@@ -570,15 +660,17 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
   const activeExtensions = useMemo(() => {
     const list: any[] = [editorThemeExtension];
-    if (settings.editorWordWrap) {
+    if (settings.editorWordWrap || syntaxLanguageMode === 'plain') {
       list.push(EditorView.lineWrapping);
     }
-    switch (activeTab) {
+    switch (syntaxLanguageMode) {
       case 'css':
         list.push(...cssExtensions);
         break;
       case 'js':
         list.push(...jsExtensions);
+        break;
+      case 'plain':
         break;
       case 'html':
       default:
@@ -616,7 +708,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     list.push(jumpHighlightExt.field);
     return list;
   }, [
-    activeTab,
+    syntaxLanguageMode,
     editorThemeExtension,
     settings.editorWordWrap,
     htmlExtensions,
@@ -628,7 +720,11 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   ]);
 
   const editorKey = isCollabEditorReady
-    ? `collab:${collabProjectId}:${activeTab}`
+    ? useVfsEditor
+      ? `collab:${collabProjectId}:${activeVfsNode?.id || 'none'}`
+      : `collab:${collabProjectId}:${activeTab}`
+    : useVfsEditor
+    ? `vfs:${activeVfsNode?.id || 'none'}`
     : 'personal-editor';
 
   // Xóa ref view cũ khi đổi editorKey
@@ -776,9 +872,13 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       const view = editorViewRef.current;
       if (!view || !isCollabEditorReady || !highlightInserts || flashes.length === 0) return;
 
-      const fresh = flashes.filter(
-        (f) => f.tab === activeTab && !seenFlashIdsRef.current.has(f.id)
-      );
+      const fresh = flashes.filter((f) => {
+        if (seenFlashIdsRef.current.has(f.id)) return false;
+        if (useVfsEditor && f.fileId) {
+          return f.fileId === activeVfsFileId;
+        }
+        return f.tab === activeTab;
+      });
       if (fresh.length === 0) return;
 
       for (const f of fresh) {
@@ -807,7 +907,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         } catch {}
       }, 1100);
     },
-    [activeTab, isCollabEditorReady, highlightInserts]
+    [activeTab, useVfsEditor, activeVfsFileId, isCollabEditorReady, highlightInserts]
   );
 
   useEffect(() => {
@@ -874,10 +974,14 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     }
   }, []);
 
-  // Nhảy tới đúng tab, dòng và cột khi người dùng bấm vào thông báo lỗi / vấn đề
+  // Nhảy tới đúng tab/tệp, dòng và cột khi người dùng bấm vào thông báo lỗi / vấn đề
   useEffect(() => {
     if (!cursorJumpTarget) return;
-    if (cursorJumpTarget.tab !== activeTab) return;
+    if (useVfsEditor) {
+      if (cursorJumpTarget.filePath && cursorJumpTarget.filePath !== activeVfsPath) return;
+    } else if (cursorJumpTarget.tab !== activeTab) {
+      return;
+    }
     if (cursorJumpTarget.nonce === lastCursorJumpNonceRef.current) return;
     if (isCollabMode && !isCollabEditorReady) return;
 
@@ -891,7 +995,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       }
     });
     return () => cancelAnimationFrame(rafId);
-  }, [cursorJumpTarget, activeTab, isCollabMode, isCollabEditorReady, applyCursorJump]);
+  }, [cursorJumpTarget, activeTab, useVfsEditor, activeVfsPath, isCollabMode, isCollabEditorReady, applyCursorJump]);
 
   // Làm nổi bật ngắn hạn các dòng được đánh dấu
   useEffect(() => {
@@ -969,8 +1073,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       }
       if (
         cursorJumpTarget &&
-        cursorJumpTarget.tab === activeTab &&
-        cursorJumpTarget.nonce !== lastCursorJumpNonceRef.current
+        cursorJumpTarget.nonce !== lastCursorJumpNonceRef.current &&
+        (useVfsEditor
+          ? !cursorJumpTarget.filePath || cursorJumpTarget.filePath === activeVfsPath
+          : cursorJumpTarget.tab === activeTab)
       ) {
         lastCursorJumpNonceRef.current = cursorJumpTarget.nonce;
         requestAnimationFrame(() => {
@@ -997,11 +1103,14 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [isCollabEditorReady, activeTab, collabYDoc, activeCollabYText, cursorJumpTarget, applyCursorJump, autoFocusDesktop, isReadOnly, isTouch, isMobile]
+    [isCollabEditorReady, activeTab, useVfsEditor, activeVfsPath, collabYDoc, activeCollabYText, cursorJumpTarget, applyCursorJump, autoFocusDesktop, isReadOnly, isTouch, isMobile]
   );
 
-  // Current code and change handler (personal mode + stats)
+  // Current code and change handler (VFS / personal mode + stats)
   const currentCode = useMemo(() => {
+    if (useVfsEditor) {
+      return activeVfsNode?.content ?? '';
+    }
     switch (activeTab) {
       case 'css':
         return cssCode;
@@ -1011,10 +1120,14 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       default:
         return htmlCode;
     }
-  }, [activeTab, htmlCode, cssCode, jsCode]);
+  }, [useVfsEditor, activeVfsNode, activeTab, htmlCode, cssCode, jsCode]);
 
   const handleCodeChange = (val: string) => {
     if (isReadOnly || isCollabMode) return;
+    if (useVfsEditor && activeVfsNode && onVfsCodeChange) {
+      onVfsCodeChange(activeVfsNode.id, val);
+      return;
+    }
     switch (activeTab) {
       case 'css':
         onCssChange(val);
@@ -1198,146 +1311,231 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
 
   return (
     <div className="flex flex-col h-full w-full overflow-hidden select-none bg-transparent text-primary">
-      {/* 3 Tabs Header */}
-      <div className="h-11 px-2.5 flex items-center justify-between gap-1.5 border-b border-subtle bg-elevated text-xs">
-        {/* Tabs: HTML, CSS, JS */}
-        <div className="flex flex-1 items-center touch-gap gap-1 min-w-0 overflow-x-auto no-scrollbar">
-          {/* HTML Tab */}
+      {/* Editor Top Bar (Explorer Toggle + Tabs) */}
+      <div className="h-11 px-2 flex items-center justify-between gap-1.5 border-b border-subtle bg-elevated text-xs">
+        {/* Toggle File Explorer button */}
+        {onToggleExplorer && (
           <button
             type="button"
-            onClick={() => onTabChange('html')}
-            className={`touch-target-h flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex-shrink-0 ${
-              activeTab === 'html'
-                ? 'bg-accent-soft text-accent border border-[var(--accent-base)]/40 shadow-xs'
-                : 'text-secondary hover:text-primary hover:bg-[var(--border-subtle)]'
+            onClick={onToggleExplorer}
+            aria-pressed={isExplorerOpen}
+            aria-label={isExplorerOpen ? 'Ẩn cây thư mục' : 'Mở cây thư mục'}
+            title={isTouch ? undefined : `${isExplorerOpen ? 'Ẩn cây thư mục' : 'Mở cây thư mục'} (Ctrl+B)`}
+            className={`touch-target-h flex items-center gap-1.5 px-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-medium border transition-colors cursor-pointer flex-shrink-0 ${
+              isExplorerOpen
+                ? 'bg-accent-soft text-accent border-[var(--accent-base)]/40'
+                : 'bg-panel border-default text-primary hover:border-[var(--accent-base)] hover:bg-[var(--border-subtle)]'
             }`}
           >
-            <span className="w-2 h-2 rounded-full bg-accent flex-shrink-0" />
-            <span>HTML</span>
-            <TabPresencePills tab="html" currentUserId={currentUserId} isCollabMode={isCollabMode} />
+            {isExplorerOpen ? (
+              <FolderTree className="w-3.5 h-3.5 flex-shrink-0" strokeWidth={1.75} />
+            ) : (
+              <PanelLeftOpen className="w-3.5 h-3.5 flex-shrink-0 text-accent" strokeWidth={1.75} />
+            )}
+            <span className="hidden sm:inline">{isExplorerOpen ? 'Tệp' : 'Mở tệp'}</span>
           </button>
+        )}
 
-          {/* CSS Tab (if enabled) */}
-          {enabledLanguages.includes('css') && (
-            <div
-              className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-all flex-shrink-0 ${
-                activeTab === 'css'
-                  ? 'bg-accent-soft border border-[var(--accent-base)]/40 shadow-xs'
-                  : 'hover:bg-[var(--border-subtle)]'
-              }`}
-            >
+        {/* Tabs: VFS Open Files OR HTML/CSS/JS */}
+        <div className="flex flex-1 items-center touch-gap gap-1 min-w-0 overflow-x-auto no-scrollbar">
+          {useVfsEditor && vfsState ? (
+            <>
+              {vfsState.openFileIds.map((fileId) => {
+                const fileNode = vfsState.nodes[fileId];
+                if (!fileNode || fileNode.type !== 'file') return null;
+                const filePath = getNodePath(vfsState.nodes, fileId);
+                const fileLang = getFileLanguageFromName(fileNode.name);
+                const isActive = vfsState.activeFileId === fileId;
+                const dotColorClass =
+                  fileLang === 'css'
+                    ? 'bg-info'
+                    : fileLang === 'js'
+                    ? 'bg-warning'
+                    : fileLang === 'json'
+                    ? 'bg-success'
+                    : fileLang === 'html'
+                    ? 'bg-accent'
+                    : 'bg-muted';
+                return (
+                  <div
+                    key={fileId}
+                    className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-all flex-shrink-0 ${
+                      isActive
+                        ? 'bg-accent-soft border border-[var(--accent-base)]/40 shadow-xs'
+                        : 'hover:bg-[var(--border-subtle)]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onVfsSelectFile?.(fileId)}
+                      title={filePath}
+                      className={`touch-target-h flex items-center gap-1.5 pl-2.5 pr-2 py-1.5 rounded-[var(--radius-sm)] text-xs font-medium transition-all cursor-pointer whitespace-nowrap ${
+                        isActive ? 'text-accent font-semibold pr-1' : 'text-secondary hover:text-primary'
+                      }`}
+                    >
+                      <span className={`w-2 h-2 rounded-full flex-shrink-0 ${dotColorClass}`} />
+                      <span className="max-w-[140px] truncate">{fileNode.name}</span>
+                    </button>
+                    {vfsState.openFileIds.length > 1 && onVfsCloseOpenFile && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onVfsCloseOpenFile(fileId);
+                        }}
+                        className={`touch-target-h flex items-center justify-center px-1.5 sm:px-1 mr-0.5 rounded text-muted hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] transition-colors cursor-pointer ${
+                          isActive ? 'opacity-80 hover:opacity-100' : 'hidden sm:group-hover/tab:flex opacity-60 hover:opacity-100'
+                        }`}
+                        title={`Đóng tab ${fileNode.name}`}
+                        aria-label={`Đóng tab ${fileNode.name}`}
+                      >
+                        <X className="w-3 h-3" strokeWidth={1.5} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </>
+          ) : (
+            <>
+              {/* HTML Tab */}
               <button
                 type="button"
-                onClick={() => onTabChange('css')}
-                className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                  activeTab === 'css' ? 'text-accent pr-1.5' : 'text-secondary hover:text-primary'
-                }`}
-              >
-                <span className="w-2 h-2 rounded-full bg-[var(--accent-2)] flex-shrink-0" />
-                <span>CSS</span>
-                <TabPresencePills tab="css" currentUserId={currentUserId} isCollabMode={isCollabMode} />
-              </button>
-              {onRemoveLanguage && allowTabCustomize && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRemoveLanguage('css');
-                  }}
-                  className={`touch-target-h flex items-center justify-center px-1.5 sm:px-1 mr-0.5 rounded text-muted hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] transition-colors cursor-pointer ${
-                    activeTab === 'css' ? 'opacity-80 hover:opacity-100' : 'hidden sm:group-hover/tab:flex opacity-60 hover:opacity-100'
-                  }`}
-                  title="Ẩn tab CSS"
-                  aria-label="Ẩn tab CSS"
-                >
-                  <X className="w-3 h-3" strokeWidth={1.5} />
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* JS Tab (if enabled) */}
-          {enabledLanguages.includes('js') && (
-            <div
-              className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-all flex-shrink-0 ${
-                activeTab === 'js'
-                  ? 'bg-accent-soft border border-[var(--accent-base)]/40 shadow-xs'
-                  : 'hover:bg-[var(--border-subtle)]'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={() => onTabChange('js')}
-                className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                  activeTab === 'js' ? 'text-accent pr-1.5' : 'text-secondary hover:text-primary'
+                onClick={() => onTabChange('html')}
+                className={`touch-target-h flex items-center gap-1.5 px-3 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                  activeTab === 'html'
+                    ? 'bg-accent-soft text-accent border border-[var(--accent-base)]/40 shadow-xs'
+                    : 'text-secondary hover:text-primary hover:bg-[var(--border-subtle)]'
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-accent flex-shrink-0" />
-                <span>JS</span>
-                <TabPresencePills tab="js" currentUserId={currentUserId} isCollabMode={isCollabMode} />
+                <span>HTML</span>
+                <TabPresencePills tab="html" currentUserId={currentUserId} isCollabMode={isCollabMode} />
               </button>
-              {onRemoveLanguage && allowTabCustomize && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRemoveLanguage('js');
-                  }}
-                  className={`touch-target-h flex items-center justify-center px-1.5 sm:px-1 mr-0.5 rounded text-muted hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] transition-colors cursor-pointer ${
-                    activeTab === 'js' ? 'opacity-80 hover:opacity-100' : 'hidden sm:group-hover/tab:flex opacity-60 hover:opacity-100'
+
+              {/* CSS Tab (if enabled) */}
+              {enabledLanguages.includes('css') && (
+                <div
+                  className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-all flex-shrink-0 ${
+                    activeTab === 'css'
+                      ? 'bg-accent-soft border border-[var(--accent-base)]/40 shadow-xs'
+                      : 'hover:bg-[var(--border-subtle)]'
                   }`}
-                  title="Ẩn tab JavaScript"
-                  aria-label="Ẩn tab JavaScript"
                 >
-                  <X className="w-3 h-3" strokeWidth={1.5} />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => onTabChange('css')}
+                    className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                      activeTab === 'css' ? 'text-accent pr-1.5' : 'text-secondary hover:text-primary'
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full bg-[var(--accent-2)] flex-shrink-0" />
+                    <span>CSS</span>
+                    <TabPresencePills tab="css" currentUserId={currentUserId} isCollabMode={isCollabMode} />
+                  </button>
+                  {onRemoveLanguage && allowTabCustomize && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveLanguage('css');
+                      }}
+                      className={`touch-target-h flex items-center justify-center px-1.5 sm:px-1 mr-0.5 rounded text-muted hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] transition-colors cursor-pointer ${
+                        activeTab === 'css' ? 'opacity-80 hover:opacity-100' : 'hidden sm:group-hover/tab:flex opacity-60 hover:opacity-100'
+                      }`}
+                      title="Ẩn tab CSS"
+                      aria-label="Ẩn tab CSS"
+                    >
+                      <X className="w-3 h-3" strokeWidth={1.5} />
+                    </button>
+                  )}
+                </div>
               )}
-            </div>
-          )}
 
-          {/* Add hidden/available language button (+) */}
-          {allowTabCustomize && onAddLanguage && (
-            <div className="relative flex-shrink-0">
-              <button
-                ref={addButtonRef}
-                type="button"
-                disabled={hiddenLanguages.length === 0}
-                onClick={() => {
-                  if (hiddenLanguages.length === 0) return;
-                  setShowAddMenu((prev) => !prev);
-                }}
-                onKeyDown={(e) => {
-                  if (hiddenLanguages.length === 0) return;
-                  if (e.key === 'ArrowDown' && !showAddMenu) {
-                    e.preventDefault();
-                    setShowAddMenu(true);
-                  }
-                }}
-                className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:w-7 sm:h-7 flex items-center justify-center rounded-[var(--radius-sm)] text-muted hover:text-primary hover:bg-[var(--border-subtle)] disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-muted transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
-                title={
-                  hiddenLanguages.length === 0
-                    ? 'Đã hiển thị tất cả tab'
-                    : isTouch
-                    ? undefined
-                    : 'Thêm tab bị ẩn'
-                }
-                aria-label="Thêm tab"
-                aria-haspopup="menu"
-                aria-expanded={showAddMenu && hiddenLanguages.length > 0}
-              >
-                <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-              </button>
+              {/* JS Tab (if enabled) */}
+              {enabledLanguages.includes('js') && (
+                <div
+                  className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-all flex-shrink-0 ${
+                    activeTab === 'js'
+                      ? 'bg-accent-soft border border-[var(--accent-base)]/40 shadow-xs'
+                      : 'hover:bg-[var(--border-subtle)]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onTabChange('js')}
+                    className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                      activeTab === 'js' ? 'text-accent pr-1.5' : 'text-secondary hover:text-primary'
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full bg-accent flex-shrink-0" />
+                    <span>JS</span>
+                    <TabPresencePills tab="js" currentUserId={currentUserId} isCollabMode={isCollabMode} />
+                  </button>
+                  {onRemoveLanguage && allowTabCustomize && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRemoveLanguage('js');
+                      }}
+                      className={`touch-target-h flex items-center justify-center px-1.5 sm:px-1 mr-0.5 rounded text-muted hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] transition-colors cursor-pointer ${
+                        activeTab === 'js' ? 'opacity-80 hover:opacity-100' : 'hidden sm:group-hover/tab:flex opacity-60 hover:opacity-100'
+                      }`}
+                      title="Ẩn tab JavaScript"
+                      aria-label="Ẩn tab JavaScript"
+                    >
+                      <X className="w-3 h-3" strokeWidth={1.5} />
+                    </button>
+                  )}
+                </div>
+              )}
 
-              <Dropdown
-                isOpen={showAddMenu && hiddenLanguages.length > 0}
-                onClose={() => setShowAddMenu(false)}
-                triggerRef={addButtonRef}
-                title="Thêm tab"
-                ariaLabel="Danh sách tab có thể mở lại"
-                items={addMenuItems}
-                minWidth={184}
-              />
-            </div>
+              {/* Add hidden/available language button (+) */}
+              {allowTabCustomize && onAddLanguage && (
+                <div className="relative flex-shrink-0">
+                  <button
+                    ref={addButtonRef}
+                    type="button"
+                    disabled={hiddenLanguages.length === 0}
+                    onClick={() => {
+                      if (hiddenLanguages.length === 0) return;
+                      setShowAddMenu((prev) => !prev);
+                    }}
+                    onKeyDown={(e) => {
+                      if (hiddenLanguages.length === 0) return;
+                      if (e.key === 'ArrowDown' && !showAddMenu) {
+                        e.preventDefault();
+                        setShowAddMenu(true);
+                      }
+                    }}
+                    className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:w-7 sm:h-7 flex items-center justify-center rounded-[var(--radius-sm)] text-muted hover:text-primary hover:bg-[var(--border-subtle)] disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-muted transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
+                    title={
+                      hiddenLanguages.length === 0
+                        ? 'Đã hiển thị tất cả tab'
+                        : isTouch
+                        ? undefined
+                        : 'Thêm tab bị ẩn'
+                    }
+                    aria-label="Thêm tab"
+                    aria-haspopup="menu"
+                    aria-expanded={showAddMenu && hiddenLanguages.length > 0}
+                  >
+                    <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  </button>
+
+                  <Dropdown
+                    isOpen={showAddMenu && hiddenLanguages.length > 0}
+                    onClose={() => setShowAddMenu(false)}
+                    triggerRef={addButtonRef}
+                    title="Thêm tab"
+                    ariaLabel="Danh sách tab có thể mở lại"
+                    items={addMenuItems}
+                    minWidth={184}
+                  />
+                </div>
+              )}
+            </>
           )}
 
           {isReadOnly && (
@@ -1430,86 +1628,175 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         onStopFollowing={onStopFollowing}
       />
 
-      {/* CodeMirror Editor Area */}
-      <div
-        className={`flex-1 overflow-hidden relative bg-transparent ${
-          isCollabEditorReady ? 'cm-collab-editor' : ''
-        }`}
-      >
-        {isCollabMode && !isCollabEditorReady ? (
-          <div
-            role="status"
-            aria-live="polite"
-            className="h-full w-full flex flex-col bg-panel p-4 gap-3 overflow-hidden"
-          >
-            <div className="flex items-center gap-2 text-secondary text-xs font-medium pb-2 border-b border-subtle">
-              <Loader2 className="w-4 h-4 animate-spin text-accent flex-shrink-0" />
-              <span>Đang tải dự án...</span>
+      {/* Main Workspace: Collapsible File Explorer + CodeMirror */}
+      <div className="flex-1 flex min-h-0 overflow-hidden relative bg-transparent">
+        {/* File Explorer Sidebar (Desktop inline, Mobile slide-over) */}
+        {isExplorerOpen && vfsState && onToggleExplorer && (
+          <>
+            {isMobile && (
+              <div
+                className="md:hidden fixed inset-0 z-20 bg-overlay/50"
+                onClick={onToggleExplorer}
+                aria-hidden="true"
+              />
+            )}
+            <div
+              className={`${
+                isMobile
+                  ? 'fixed inset-y-0 left-0 z-30 w-64 max-w-[82vw] shadow-[var(--shadow-overlay)] pt-safe pb-safe'
+                  : 'w-56 lg:w-64 flex-shrink-0 h-full'
+              }`}
+            >
+              <FileExplorer
+                nodes={vfsState.nodes}
+                activeFileId={vfsState.activeFileId}
+                expandedFolderIds={vfsState.expandedFolderIds}
+                isReadOnly={isReadOnly}
+                isCollabVirtualMode={!useVfsEditor}
+                activeCollabTab={activeTab}
+                onSelectCollabTab={(t) => {
+                  onTabChange(t);
+                  if (isMobile) onToggleExplorer();
+                }}
+                onSelectFile={(fid) => {
+                  onVfsSelectFile?.(fid);
+                  if (isMobile) onToggleExplorer();
+                }}
+                onToggleFolder={(fid) => onVfsToggleFolder?.(fid)}
+                onCreateNode={(pid, type, name) =>
+                  onVfsCreateNode ? onVfsCreateNode(pid, type, name) : { ok: false }
+                }
+                onRenameNode={(nid, name) =>
+                  onVfsRenameNode ? onVfsRenameNode(nid, name) : { ok: false }
+                }
+                onMoveNode={(nid, targetPid) =>
+                  onVfsMoveNode ? onVfsMoveNode(nid, targetPid) : { ok: false }
+                }
+                onDeleteNode={(nid) => onVfsDeleteNode?.(nid)}
+                onDeleteNodes={(nids) => onVfsDeleteNodes?.(nids)}
+                onImportFiles={onVfsImportFiles}
+                onResetSample={() => onVfsResetSample?.()}
+                onExportZip={() => onVfsExportZip?.()}
+                onCollapse={onToggleExplorer}
+                isExportingZip={isExportingZip}
+              />
             </div>
-            <div className="flex-1 flex gap-3 overflow-hidden animate-pulse">
-              <div className="w-8 flex flex-col gap-2.5 pt-0.5 flex-shrink-0">
-                <div className="h-3 w-5 rounded bg-elevated" />
-                <div className="h-3 w-4 rounded bg-elevated" />
-                <div className="h-3 w-5 rounded bg-elevated" />
-                <div className="h-3 w-4 rounded bg-elevated" />
-                <div className="h-3 w-6 rounded bg-elevated" />
-                <div className="h-3 w-4 rounded bg-elevated" />
-                <div className="h-3 w-5 rounded bg-elevated" />
-                <div className="h-3 w-4 rounded bg-elevated" />
-              </div>
-              <div className="flex-1 flex flex-col gap-2.5 pt-0.5">
-                <div className="h-3 w-3/5 rounded bg-elevated" />
-                <div className="h-3 w-2/5 rounded bg-elevated" />
-                <div className="h-3 w-4/5 rounded bg-elevated" />
-                <div className="h-3 w-1/2 rounded bg-elevated" />
-                <div className="h-3 w-3/4 rounded bg-elevated" />
-                <div className="h-3 w-1/3 rounded bg-elevated" />
-                <div className="h-3 w-2/3 rounded bg-elevated" />
-                <div className="h-3 w-2/5 rounded bg-elevated" />
-              </div>
-            </div>
-          </div>
-        ) : (
-          <CodeMirror
-            key={editorKey}
-            value={isCollabEditorReady ? undefined : currentCode}
-            height="100%"
-            theme={settings.mode === 'dark' ? 'dark' : 'light'}
-            extensions={activeExtensions}
-            onCreateEditor={handleEditorCreated}
-            onChange={isCollabEditorReady ? undefined : handleCodeChange}
-            readOnly={isReadOnly}
-            editable={!isReadOnly}
-            basicSetup={{
-              lineNumbers: settings.editorLineNumbers,
-              highlightActiveLineGutter: true,
-              highlightSpecialChars: true,
-              history: !isCollabEditorReady,
-              foldGutter: true,
-              drawSelection: true,
-              dropCursor: true,
-              allowMultipleSelections: true,
-              indentOnInput: true,
-              syntaxHighlighting: true,
-              bracketMatching: true,
-              closeBrackets: true,
-              autocompletion: true,
-              rectangularSelection: true,
-              crosshairCursor: true,
-              highlightActiveLine: true,
-              highlightSelectionMatches: true,
-              closeBracketsKeymap: true,
-              defaultKeymap: true,
-              searchKeymap: true,
-              historyKeymap: !isCollabEditorReady,
-              foldKeymap: true,
-              completionKeymap: true,
-              lintKeymap: true,
-              tabSize: 2,
-            }}
-            className="h-full font-mono"
-          />
+          </>
         )}
+
+        {/* CodeMirror Editor Area */}
+        <div
+          className={`flex-1 min-w-0 overflow-hidden relative bg-transparent flex flex-col ${
+            isCollabEditorReady ? 'cm-collab-editor' : ''
+          }`}
+        >
+          {isCollabMode && !isCollabEditorReady ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="h-full w-full flex flex-col bg-panel p-4 gap-3 overflow-hidden"
+            >
+              <div className="flex items-center gap-2 text-secondary text-xs font-medium pb-2 border-b border-subtle">
+                <Loader2 className="w-4 h-4 animate-spin text-accent flex-shrink-0" />
+                <span>Đang tải dự án...</span>
+              </div>
+              <div className="flex-1 flex gap-3 overflow-hidden animate-pulse">
+                <div className="w-8 flex flex-col gap-2.5 pt-0.5 flex-shrink-0">
+                  <div className="h-3 w-5 rounded bg-elevated" />
+                  <div className="h-3 w-4 rounded bg-elevated" />
+                  <div className="h-3 w-5 rounded bg-elevated" />
+                  <div className="h-3 w-4 rounded bg-elevated" />
+                  <div className="h-3 w-6 rounded bg-elevated" />
+                  <div className="h-3 w-4 rounded bg-elevated" />
+                  <div className="h-3 w-5 rounded bg-elevated" />
+                  <div className="h-3 w-4 rounded bg-elevated" />
+                </div>
+                <div className="flex-1 flex flex-col gap-2.5 pt-0.5">
+                  <div className="h-3 w-3/5 rounded bg-elevated" />
+                  <div className="h-3 w-2/5 rounded bg-elevated" />
+                  <div className="h-3 w-4/5 rounded bg-elevated" />
+                  <div className="h-3 w-1/2 rounded bg-elevated" />
+                  <div className="h-3 w-3/4 rounded bg-elevated" />
+                  <div className="h-3 w-1/3 rounded bg-elevated" />
+                  <div className="h-3 w-2/3 rounded bg-elevated" />
+                  <div className="h-3 w-2/5 rounded bg-elevated" />
+                </div>
+              </div>
+            </div>
+          ) : useVfsEditor && !activeVfsNode ? (
+            <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center bg-panel gap-3">
+              <FolderOpen className="w-10 h-10 text-muted" strokeWidth={1.5} />
+              <div className="space-y-1 max-w-xs">
+                <p className="text-sm font-semibold text-primary">Chưa chọn tệp nào</p>
+                <p className="text-xs text-secondary">
+                  Chọn một tệp từ cây thư mục bên trái hoặc khôi phục dự án mẫu để bắt đầu.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {!isExplorerOpen && onToggleExplorer && (
+                  <button
+                    type="button"
+                    onClick={onToggleExplorer}
+                    className="px-3 py-1.5 rounded-[var(--radius-sm)] bg-accent text-accent-on text-xs font-semibold cursor-pointer"
+                  >
+                    Mở cây thư mục
+                  </button>
+                )}
+                {onVfsResetSample && (
+                  <button
+                    type="button"
+                    onClick={onVfsResetSample}
+                    className="px-3 py-1.5 rounded-[var(--radius-sm)] bg-elevated border border-default text-xs font-medium text-primary hover:bg-hover cursor-pointer"
+                  >
+                    Khôi phục dự án mẫu
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <CodeMirror
+                key={editorKey}
+                value={isCollabEditorReady ? undefined : currentCode}
+                height="100%"
+                theme={settings.mode === 'dark' ? 'dark' : 'light'}
+                extensions={activeExtensions}
+                onCreateEditor={handleEditorCreated}
+                onChange={isCollabEditorReady ? undefined : handleCodeChange}
+                readOnly={isReadOnly}
+                editable={!isReadOnly}
+                basicSetup={{
+                  lineNumbers: settings.editorLineNumbers,
+                  highlightActiveLineGutter: true,
+                  highlightSpecialChars: true,
+                  history: !isCollabEditorReady,
+                  foldGutter: true,
+                  drawSelection: true,
+                  dropCursor: true,
+                  allowMultipleSelections: true,
+                  indentOnInput: true,
+                  syntaxHighlighting: true,
+                  bracketMatching: true,
+                  closeBrackets: true,
+                  autocompletion: true,
+                  rectangularSelection: true,
+                  crosshairCursor: true,
+                  highlightActiveLine: true,
+                  highlightSelectionMatches: true,
+                  closeBracketsKeymap: true,
+                  defaultKeymap: true,
+                  searchKeymap: true,
+                  historyKeymap: !isCollabEditorReady,
+                  foldKeymap: true,
+                  completionKeymap: true,
+                  lintKeymap: true,
+                  tabSize: 2,
+                }}
+                className="h-full font-mono"
+              />
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Touch / Mobile Quick-Coding Accessory Bar (keeps on-screen keyboard open) */}
@@ -1568,7 +1855,11 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       {/* Editor Footer */}
       <div className="editor-status-footer h-6 px-3 flex items-center justify-between border-t border-subtle bg-elevated text-[11px] font-mono text-muted overflow-hidden flex-shrink-0">
         <div className="flex items-center gap-2 min-w-0 truncate">
-          <span>Tab: {activeTab.toUpperCase()}</span>
+          <span>
+            {useVfsEditor && activeVfsPath
+              ? `Tệp: ${activeVfsPath}`
+              : `Tab: ${activeTab.toUpperCase()}`}
+          </span>
           <span className="hidden sm:inline">•</span>
           <span className="hidden sm:inline">Thụt lề: 2 spaces</span>
           <span>•</span>

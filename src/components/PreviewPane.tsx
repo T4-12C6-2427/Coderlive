@@ -18,6 +18,8 @@ import {
   LocateFixed,
   Maximize2,
   Minimize2,
+  ArrowLeft,
+  FileCode2,
 } from 'lucide-react';
 import {
   DeviceMode,
@@ -48,7 +50,14 @@ interface PreviewPaneProps {
   staticIssues: StaticIssue[];
   onRuntimeMessage: (msg: ConsoleMessage) => void;
   onClearConsole: () => void;
-  onJumpToLocation?: (loc: { tab: EditorTab; line: number; col?: number }) => void;
+  onJumpToLocation?: (loc: { tab: EditorTab; filePath?: string | null; line: number; col?: number }) => void;
+  // Multi-file preview navigation
+  htmlPages?: Array<{ id: string; path: string; name: string }>;
+  activeHtmlPageId?: string | null;
+  canNavigateBack?: boolean;
+  onNavigateBack?: () => void;
+  onSelectHtmlPage?: (fileId: string) => void;
+  onNavigateRelativeLink?: (href: string, fromPath: string) => void;
   // Stage 4: Đồng bộ chế độ xem trước (tắt mặc định)
   isCollabMode?: boolean;
   syncPreviewEnabled?: boolean;
@@ -64,11 +73,16 @@ interface PreviewPaneProps {
 function formatLocationLabel(
   tab?: EditorTab | null,
   line?: number | null,
-  col?: number | null
+  col?: number | null,
+  filePath?: string | null
 ): string | null {
-  if (!line && !tab) return null;
+  if (!line && !tab && !filePath) return null;
   const parts: string[] = [];
-  if (tab) parts.push(tab.toUpperCase());
+  if (filePath) {
+    parts.push(filePath);
+  } else if (tab) {
+    parts.push(tab.toUpperCase());
+  }
   if (line && line > 0) parts.push(`dòng ${line}`);
   if (col && col > 0) parts.push(`cột ${col}`);
   return parts.length > 0 ? parts.join(', ') : null;
@@ -87,6 +101,12 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   onRuntimeMessage,
   onClearConsole,
   onJumpToLocation,
+  htmlPages,
+  activeHtmlPageId = null,
+  canNavigateBack = false,
+  onNavigateBack,
+  onSelectHtmlPage,
+  onNavigateRelativeLink,
   isCollabMode = false,
   syncPreviewEnabled = false,
   onToggleSyncPreview,
@@ -133,6 +153,8 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   channelTokenRef.current = channelToken;
   const onRuntimeMessageRef = useRef(onRuntimeMessage);
   onRuntimeMessageRef.current = onRuntimeMessage;
+  const onNavigateRelativeLinkRef = useRef(onNavigateRelativeLink);
+  onNavigateRelativeLinkRef.current = onNavigateRelativeLink;
 
   // Double-buffering iframe: cập nhật nền ở iframe dự phòng rồi hoán đổi khi nạp xong để tránh nháy trắng
   useEffect(() => {
@@ -215,6 +237,15 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
       if (data.source !== 'coderlive-preview') return;
       if (data.token !== channelTokenRef.current) return;
 
+      if (data.sourceType === 'navigate') {
+        const href = typeof data.resourceUrl === 'string' ? data.resourceUrl : String(data.message || '');
+        const fromPath = typeof data.url === 'string' ? data.url : '';
+        if (href && onNavigateRelativeLinkRef.current) {
+          onNavigateRelativeLinkRef.current(href, fromPath);
+        }
+        return;
+      }
+
       const rawMessage = typeof data.message === 'string' ? data.message : String(data.message ?? '');
       if (isExtensionOrHostUrl(data.url) || isExtensionOrHostUrl(rawMessage)) return;
 
@@ -246,6 +277,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         type: msgType,
         message: rawMessage,
         tab: mapped.tab,
+        filePath: mapped.filePath ?? null,
         line: mapped.line,
         col: mapped.col,
         stack: mapped.stack,
@@ -370,6 +402,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     if (!onJumpToLocation || !msg.line) return;
     onJumpToLocation({
       tab: msg.tab || 'js',
+      filePath: msg.filePath ?? null,
       line: msg.line,
       col: msg.col ?? 1,
     });
@@ -379,6 +412,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     if (!onJumpToLocation) return;
     onJumpToLocation({
       tab: issue.tab,
+      filePath: issue.filePath ?? null,
       line: issue.line,
       col: issue.col ?? 1,
     });
@@ -424,7 +458,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   };
 
   const latestErrorLocation = latestError
-    ? formatLocationLabel(latestError.tab, latestError.line, latestError.col)
+    ? formatLocationLabel(latestError.tab, latestError.line, latestError.col, latestError.filePath)
     : null;
 
   return (
@@ -454,9 +488,42 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
               Khung xem trước
             </span>
           </div>
-          <span className="text-[11px] text-muted hidden xl:inline flex-shrink-0 truncate">
-            (Thời gian thực)
-          </span>
+
+          {htmlPages && htmlPages.length > 0 ? (
+            <div className="flex items-center gap-1 min-w-0">
+              {onNavigateBack && (
+                <button
+                  type="button"
+                  disabled={!canNavigateBack}
+                  onClick={onNavigateBack}
+                  title="Quay lại trang HTML trước đó"
+                  aria-label="Quay lại trang trước"
+                  className="p-1 rounded-[var(--radius-xs)] border border-default bg-panel text-secondary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex-shrink-0"
+                >
+                  <ArrowLeft className="w-3 h-3" strokeWidth={1.75} />
+                </button>
+              )}
+              <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel min-w-0 max-w-[180px]">
+                <FileCode2 className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
+                <select
+                  value={activeHtmlPageId || ''}
+                  onChange={(e) => onSelectHtmlPage?.(e.target.value)}
+                  aria-label="Chọn trang HTML đang xem trước"
+                  className="bg-transparent text-[11px] font-mono text-primary outline-none cursor-pointer min-w-0 truncate"
+                >
+                  {htmlPages.map((pg) => (
+                    <option key={pg.id} value={pg.id} className="bg-elevated text-primary">
+                      /{pg.path}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          ) : (
+            <span className="text-[11px] text-muted hidden xl:inline flex-shrink-0 truncate">
+              (Thời gian thực)
+            </span>
+          )}
         </div>
 
         {/* Device Switcher & Controls */}
@@ -823,7 +890,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                     </div>
                   ) : (
                     filteredMessages.map((msg) => {
-                      const locLabel = formatLocationLabel(msg.tab, msg.line, msg.col);
+                      const locLabel = formatLocationLabel(msg.tab, msg.line, msg.col, msg.filePath);
                       const isJumpable = Boolean(msg.line && onJumpToLocation);
                       const repeatCount = msg.count ?? 1;
 
@@ -958,7 +1025,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                     </div>
                   ) : (
                     filteredIssues.map((issue) => {
-                      const locLabel = formatLocationLabel(issue.tab, issue.line, issue.col);
+                      const locLabel = formatLocationLabel(issue.tab, issue.line, issue.col, issue.filePath);
                       return (
                         <div
                           key={issue.id}

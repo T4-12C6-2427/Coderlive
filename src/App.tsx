@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Header } from './components/Header';
 import { EditorPane } from './components/EditorPane';
+import { ImportedVfsFileItem } from './components/FileExplorer';
 import { PreviewPane } from './components/PreviewPane';
 import { Resizer } from './components/Resizer';
 import { ConfirmModal } from './components/ConfirmModal';
@@ -82,6 +83,9 @@ import {
   CollabPreviewSyncState,
   TemplatePrefs,
   TemplateRelatedLesson,
+  VfsNode,
+  VfsNodeType,
+  VfsWorkspaceState,
 } from './types';
 import { CourseId } from './types/learning';
 import {
@@ -100,7 +104,11 @@ import {
   removeRecentProject,
 } from './lib/draftsAndRecents';
 import { useAuth } from './contexts/AuthContext';
-import { formatPublicEmailOrUsername, getAccountIdentity } from './lib/usernameAuth';
+import {
+  formatPublicEmailOrUsername,
+  getAccountIdentity,
+  getVerifiedPublicEmail,
+} from './lib/usernameAuth';
 import {
   getUserProjects,
   getGuestProjects,
@@ -129,7 +137,7 @@ import {
   savePendingCollabInvite,
   getPendingCollabInvite,
   clearPendingCollabInvite,
-  subscribePendingJoinRequests,
+  subscribeOwnerPendingJoinRequests,
   subscribeBlockedCollabUsers,
   subscribeProjectSentInvites,
   subscribeUserInviteInbox,
@@ -156,6 +164,11 @@ import {
   publishCollabPreviewSync,
 } from './services/collabSideService';
 import { CollabProvider, electCompactionLeader } from './lib/CollabProvider';
+import {
+  CANONICAL_CSS_DIR_ID,
+  CANONICAL_HTML_FILE_ID,
+  CANONICAL_JS_DIR_ID,
+} from './lib/collabYjsHelpers';
 import { PresenceManager, PresenceJoinLeaveNotice } from './lib/PresenceManager';
 import { CollabEditLockManager } from './lib/CollabEditLockManager';
 import {
@@ -165,7 +178,31 @@ import {
 import { getPresenceDisplayName, getUserPresenceColor } from './lib/presenceIdentity';
 import { testConnection, isFirebaseConfigValid, firebaseConfigError, rtdb } from './lib/firebase';
 import { combineCode, compilePreviewDocument, migrateProjectCode } from './lib/codeCompiler';
-import { runStaticChecks } from './lib/staticLinter';
+import { lintCssCode, lintHtmlCode, runStaticChecks } from './lib/staticLinter';
+import {
+  createNodesAtPath,
+  createStarterVfsWorkspace,
+  createVfsFromTabCodes,
+  extractLegacyTabCodesFromVfs,
+  findNodeByPath,
+  getEditorTabForLanguage,
+  getFileLanguageFromName,
+  getFolderDescendantIds,
+  getNodePath,
+  getVfsStorageKey,
+  isDescendantOrSelf,
+  isHtmlFileName,
+  isVfsWorkspaceEmpty,
+  listAllFiles,
+  listHtmlFiles,
+  loadVfsWorkspace,
+  pickPrimaryHtmlFile,
+  resolveRelativeVfsPath,
+  saveVfsWorkspace,
+  validateNodeName,
+} from './lib/vfsUtils';
+import { compileVirtualProjectPreview, VfsMissingReference } from './lib/vfsCompiler';
+import { exportTabProjectToZip, exportVfsProjectToZip } from './lib/vfsZipExport';
 import {
   loadLocalTemplatePrefs,
   loadCloudTemplatePrefs,
@@ -232,39 +269,88 @@ export default function App() {
   // Active Editor Tab ('html' | 'css' | 'js')
   const [activeTab, setActiveTab] = useState<EditorTab>('html');
 
-  // Code state: Always start completely empty on startup
-  const [htmlCode, setHtmlCode] = useState<string>('');
-  const [cssCode, setCssCode] = useState<string>('');
-  const [jsCode, setJsCode] = useState<string>('');
+  // Virtual File System workspace (persisted in localStorage)
+  const initialScratchVfs = useMemo<VfsWorkspaceState>(() => {
+    const scratchGuestKey = getVfsStorageKey({
+      isSharedView: false,
+      collabProjectId: null,
+      projectId: null,
+      userId: null,
+    });
+    const saved = loadVfsWorkspace(scratchGuestKey);
+    if (saved) return saved;
+    try {
+      const legacyRaw = localStorage.getItem(STORAGE_KEYS.TABS_CODE);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw);
+        if (parsed && (parsed.htmlCode || parsed.cssCode || parsed.jsCode)) {
+          return createVfsFromTabCodes(
+            parsed.htmlCode || '',
+            parsed.cssCode || '',
+            parsed.jsCode || ''
+          );
+        }
+      }
+    } catch {}
+    return createStarterVfsWorkspace();
+  }, []);
+
+  const initialLegacyCodes = useMemo(
+    () => extractLegacyTabCodesFromVfs(initialScratchVfs),
+    [initialScratchVfs]
+  );
+
+  const [vfsWorkspace, setVfsWorkspace] = useState<VfsWorkspaceState>(initialScratchVfs);
+  const vfsWorkspaceRef = useRef<VfsWorkspaceState>(vfsWorkspace);
+  vfsWorkspaceRef.current = vfsWorkspace;
+  const hydratedVfsKeyRef = useRef<string | null>(
+    getVfsStorageKey({
+      isSharedView: false,
+      collabProjectId: null,
+      projectId: null,
+      userId: null,
+    })
+  );
+
+  const [collabVfsWorkspace, setCollabVfsWorkspace] = useState<VfsWorkspaceState>(() =>
+    createVfsFromTabCodes('', '', '', { isExplorerOpen: true })
+  );
+  const collabVfsWorkspaceRef = useRef<VfsWorkspaceState>(collabVfsWorkspace);
+  collabVfsWorkspaceRef.current = collabVfsWorkspace;
+  const collabVfsInitializedRef = useRef<boolean>(false);
+
+  const [previewVfsSnapshot, setPreviewVfsSnapshot] = useState<{
+    nodes: VfsWorkspaceState['nodes'];
+    activeHtmlId: string | null;
+  }>(() => ({
+    nodes: initialScratchVfs.nodes,
+    activeHtmlId: initialScratchVfs.activePreviewHtmlId,
+  }));
+  const [previewNavHistory, setPreviewNavHistory] = useState<string[]>([]);
+  const [isResetSampleModalOpen, setIsResetSampleModalOpen] = useState<boolean>(false);
+  const [isExportingZip, setIsExportingZip] = useState<boolean>(false);
+
+  // Code state (synchronized with active VFS files in VFS mode, or direct in Collab/Shared mode)
+  const [htmlCode, setHtmlCode] = useState<string>(initialLegacyCodes.htmlCode);
+  const [cssCode, setCssCode] = useState<string>(initialLegacyCodes.cssCode);
+  const [jsCode, setJsCode] = useState<string>(initialLegacyCodes.jsCode);
 
   // Debounced snapshot cho sandbox preview iframe + source map + channel token
   const [previewSnapshot, setPreviewSnapshot] = useState<{
     html: string;
     css: string;
     js: string;
-  }>({ html: '', css: '', js: '' });
+  }>({
+    html: initialLegacyCodes.htmlCode,
+    css: initialLegacyCodes.cssCode,
+    js: initialLegacyCodes.jsCode,
+  });
   const lastCompiledCodesRef = useRef<{ html: string; css: string; js: string }>({
-    html: '',
-    css: '',
-    js: '',
+    html: initialLegacyCodes.htmlCode,
+    css: initialLegacyCodes.cssCode,
+    js: initialLegacyCodes.jsCode,
   });
   const [refreshTrigger, setRefreshTrigger] = useState<number>(0);
-
-  const compiledPreview = useMemo(() => {
-    const token = `ch_${refreshTrigger}_${Date.now().toString(36)}_${Math.random()
-      .toString(36)
-      .slice(2, 9)}`;
-    const compiled = compilePreviewDocument(
-      previewSnapshot.html,
-      previewSnapshot.css,
-      previewSnapshot.js,
-      token
-    );
-    return {
-      token,
-      ...compiled,
-    };
-  }, [previewSnapshot, refreshTrigger]);
 
   const updatePreviewSnapshot = useCallback(
     (html: string, css: string, js: string, clearErrors = true) => {
@@ -313,6 +399,7 @@ export default function App() {
     htmlCode: string;
     cssCode: string;
     jsCode: string;
+    vfsSnapshot: VfsWorkspaceState | null;
     activeLanguages: LanguageId[];
     runHiddenTabs: RunHiddenTabs;
     activeTab: EditorTab;
@@ -322,6 +409,8 @@ export default function App() {
     collabProjectId: string | null;
   } | null>(null);
   const hasCapturedGuestDraftRef = useRef<boolean>(false);
+  const hasResolvedInitialAuthRef = useRef<boolean>(false);
+  const hasGuestEditedVfsRef = useRef<boolean>(false);
 
   // Collaborative Team Modals & Flows
   const [defaultNewProjectType, setDefaultNewProjectType] = useState<'personal' | 'collab'>('personal');
@@ -377,6 +466,135 @@ export default function App() {
   const [isSharedView, setIsSharedView] = useState<boolean>(false);
   const [sharedProjectData, setSharedProjectData] = useState<Project | null>(null);
   const [sharedAuthorEmail, setSharedAuthorEmail] = useState<string | undefined>(undefined);
+
+  const isCollabMode = Boolean(activeCollabProject && !isSharedView);
+  const isVfsMode = !isSharedView;
+  const activeVfsWorkspace = isCollabMode ? collabVfsWorkspace : vfsWorkspace;
+  const activeVfsWorkspaceRef = isCollabMode ? collabVfsWorkspaceRef : vfsWorkspaceRef;
+
+  const reconcileCollabVfsState = useCallback(
+    (
+      prev: VfsWorkspaceState,
+      nextNodes: Record<string, VfsNode>,
+      isInitialHydrate = false
+    ): VfsWorkspaceState => {
+      const openFileIds = prev.openFileIds.filter(
+        (id) => Boolean(nextNodes[id] && nextNodes[id].type === 'file')
+      );
+
+      let activeFileId =
+        prev.activeFileId && nextNodes[prev.activeFileId]?.type === 'file'
+          ? prev.activeFileId
+          : null;
+
+      if (!activeFileId) {
+        activeFileId =
+          openFileIds[0] ||
+          (nextNodes[CANONICAL_HTML_FILE_ID]?.type === 'file'
+            ? CANONICAL_HTML_FILE_ID
+            : null) ||
+          pickPrimaryHtmlFile(nextNodes)?.id ||
+          listAllFiles(nextNodes)[0]?.node.id ||
+          null;
+      }
+
+      if (activeFileId && !openFileIds.includes(activeFileId)) {
+        openFileIds.unshift(activeFileId);
+      }
+
+      const expandedFolderIds: Record<string, boolean> = {};
+      for (const [fid, exp] of Object.entries(prev.expandedFolderIds)) {
+        if (exp && nextNodes[fid]?.type === 'folder') {
+          expandedFolderIds[fid] = true;
+        }
+      }
+      if (isInitialHydrate) {
+        if (nextNodes[CANONICAL_CSS_DIR_ID]?.type === 'folder') {
+          expandedFolderIds[CANONICAL_CSS_DIR_ID] = true;
+        }
+        if (nextNodes[CANONICAL_JS_DIR_ID]?.type === 'folder') {
+          expandedFolderIds[CANONICAL_JS_DIR_ID] = true;
+        }
+      }
+
+      const activePreviewHtmlId =
+        prev.activePreviewHtmlId &&
+        nextNodes[prev.activePreviewHtmlId]?.type === 'file' &&
+        isHtmlFileName(nextNodes[prev.activePreviewHtmlId].name)
+          ? prev.activePreviewHtmlId
+          : pickPrimaryHtmlFile(nextNodes)?.id || null;
+
+      return {
+        version: 1,
+        nodes: nextNodes,
+        activeFileId,
+        openFileIds,
+        expandedFolderIds,
+        activePreviewHtmlId,
+        isExplorerOpen: prev.isExplorerOpen,
+      };
+    },
+    []
+  );
+
+  const currentVfsStorageKey = useMemo(
+    () =>
+      getVfsStorageKey({
+        isSharedView,
+        collabProjectId: activeCollabProject?.id,
+        projectId: activeProject?.id,
+        userId: currentUser?.uid,
+      }),
+    [isSharedView, activeCollabProject?.id, activeProject?.id, currentUser?.uid]
+  );
+
+  const compiledPreview = useMemo(() => {
+    const token = `ch_${refreshTrigger}_${Date.now().toString(36)}_${Math.random()
+      .toString(36)
+      .slice(2, 9)}`;
+    if (isVfsMode) {
+      const compiled = compileVirtualProjectPreview(
+        previewVfsSnapshot.nodes,
+        previewVfsSnapshot.activeHtmlId,
+        token,
+        { fallbackInjectLegacyStyleAndScript: isCollabMode }
+      );
+      return {
+        token,
+        ...compiled,
+        isVfs: true as const,
+      };
+    }
+    const compiled = compilePreviewDocument(
+      previewSnapshot.html,
+      previewSnapshot.css,
+      previewSnapshot.js,
+      token
+    );
+    return {
+      token,
+      ...compiled,
+      activeHtmlId: null as string | null,
+      activeHtmlPath: null as string | null,
+      missingReferences: [] as VfsMissingReference[],
+      isVfs: false as const,
+    };
+  }, [isVfsMode, isCollabMode, previewVfsSnapshot, previewSnapshot, refreshTrigger]);
+
+  const vfsHtmlPages = useMemo(() => {
+    if (!isVfsMode) return undefined;
+    return listHtmlFiles(activeVfsWorkspace.nodes).map(({ node, path }) => ({
+      id: node.id,
+      path,
+      name: node.name,
+    }));
+  }, [isVfsMode, activeVfsWorkspace.nodes]);
+
+  const activeVfsFileNode = useMemo(() => {
+    if (!isVfsMode || !activeVfsWorkspace.activeFileId) return null;
+    const node = activeVfsWorkspace.nodes[activeVfsWorkspace.activeFileId];
+    return node && node.type === 'file' ? node : null;
+  }, [isVfsMode, activeVfsWorkspace.activeFileId, activeVfsWorkspace.nodes]);
 
   // Modals & Panels
   const [isClearModalOpen, setIsClearModalOpen] = useState(false);
@@ -636,13 +854,24 @@ export default function App() {
     });
   }, []);
 
-  // Global Keyboard shortcuts: Ctrl/Cmd+K (Command Palette), Ctrl+Alt+N (New Project), Ctrl+Alt+E/P (Expand panes), Esc (Collapse pane)
+  // Global Keyboard shortcuts: Ctrl/Cmd+K (Command Palette), Ctrl+B (Toggle File Explorer), Ctrl+Alt+N (New Project), Ctrl+Alt+E/P (Expand panes), Esc (Collapse pane)
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setIsCommandPaletteOpen((prev) => !prev);
         return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b' && !isLearningOpen) {
+        if (isVfsMode) {
+          e.preventDefault();
+          if (isCollabMode) {
+            setCollabVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
+          } else {
+            setVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
+          }
+          return;
+        }
       }
       if ((e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey) {
         const k = e.key.toLowerCase();
@@ -688,6 +917,8 @@ export default function App() {
     handleToggleExpandCode,
     handleToggleExpandPreview,
     isLearningOpen,
+    isVfsMode,
+    isCollabMode,
     isCommandPaletteOpen,
     isProjectsPanelOpen,
     isTemplatesDrawerOpen,
@@ -705,6 +936,7 @@ export default function App() {
   const [staticIssues, setStaticIssues] = useState<StaticIssue[]>([]);
   const [cursorJumpTarget, setCursorJumpTarget] = useState<{
     tab: EditorTab;
+    filePath?: string | null;
     line: number;
     col?: number;
     nonce: number;
@@ -719,6 +951,8 @@ export default function App() {
   const isCodeEmpty =
     activeCollabProject && !isSharedView
       ? isCollabCodeEmpty
+      : isVfsMode
+      ? isVfsWorkspaceEmpty(vfsWorkspace)
       : !htmlCode && !cssCode && !jsCode;
 
   const activeLanguagesRef = useRef<LanguageId[]>(activeLanguages);
@@ -729,12 +963,23 @@ export default function App() {
   activeTabRef.current = activeTab;
 
   const getLiveCodes = useCallback((): { html: string; css: string; js: string } => {
-    if (activeCollabProject && !isSharedView && collabProviderRef.current) {
-      const snap = collabProviderRef.current.getCodeSnapshot();
-      return { html: snap.htmlCode, css: snap.cssCode, js: snap.jsCode };
+    if (isCollabMode) {
+      const legacy = extractLegacyTabCodesFromVfs(collabVfsWorkspaceRef.current);
+      if (legacy.htmlCode || legacy.cssCode || legacy.jsCode) {
+        return { html: legacy.htmlCode, css: legacy.cssCode, js: legacy.jsCode };
+      }
+      if (collabProviderRef.current) {
+        const snap = collabProviderRef.current.getCodeSnapshot();
+        return { html: snap.htmlCode, css: snap.cssCode, js: snap.jsCode };
+      }
+      return { html: '', css: '', js: '' };
+    }
+    if (isVfsMode) {
+      const legacy = extractLegacyTabCodesFromVfs(vfsWorkspaceRef.current);
+      return { html: legacy.htmlCode, css: legacy.cssCode, js: legacy.jsCode };
     }
     return { html: htmlCode, css: cssCode, js: jsCode };
-  }, [activeCollabProject, isSharedView, htmlCode, cssCode, jsCode]);
+  }, [isCollabMode, isVfsMode, htmlCode, cssCode, jsCode]);
 
   // Test Firebase connection on boot & run dev-time template audit
   useEffect(() => {
@@ -854,69 +1099,77 @@ export default function App() {
   ]);
 
   const seenRequestKeysRef = useRef<Record<string, Set<string>>>({});
-  const initializedRequestProjectsRef = useRef<Set<string>>(new Set());
+  const initializedOwnerRequestsRef = useRef<string | null>(null);
   const inviteModalProjectIdRef = useRef<string | null>(null);
   inviteModalProjectIdRef.current = inviteModalProjectId;
 
   useEffect(() => {
-    if (!ownedCollabProjectIdsKey) {
+    const ownerUid = currentUser?.uid || '';
+    if (!ownerUid || !ownedCollabProjectIdsKey) {
       setPendingJoinRequestsByProject({});
       seenRequestKeysRef.current = {};
-      initializedRequestProjectsRef.current = new Set();
+      initializedOwnerRequestsRef.current = null;
       return;
     }
 
     const projectIds = ownedCollabProjectIdsKey.split(',').filter(Boolean);
     const activeSet = new Set(projectIds);
 
-    // Dọn dẹp cache cho dự án không còn sở hữu
-    setPendingJoinRequestsByProject((prev) => {
-      const next: Record<string, CollabJoinRequest[]> = {};
-      for (const id of projectIds) {
-        if (prev[id]) next[id] = prev[id];
-      }
-      return next;
-    });
-
     for (const cachedId of Object.keys(seenRequestKeysRef.current)) {
       if (!activeSet.has(cachedId)) {
         delete seenRequestKeysRef.current[cachedId];
-        initializedRequestProjectsRef.current.delete(cachedId);
       }
     }
 
-    const unsubs = projectIds.map((projId) =>
-      subscribePendingJoinRequests(projId, (requests) => {
-        setPendingJoinRequestsByProject((prev) => ({
-          ...prev,
-          [projId]: requests,
-        }));
+    const unsub = subscribeOwnerPendingJoinRequests(ownerUid, (allRequests) => {
+      const grouped: Record<string, CollabJoinRequest[]> = {};
+      for (const req of allRequests) {
+        if (!activeSet.has(req.projectId)) continue;
+        if (!grouped[req.projectId]) grouped[req.projectId] = [];
+        grouped[req.projectId].push(req);
+      }
 
-        if (!initializedRequestProjectsRef.current.has(projId)) {
-          initializedRequestProjectsRef.current.add(projId);
-          seenRequestKeysRef.current[projId] = new Set(requests.map((r) => r.requesterUid));
-          return;
+      setPendingJoinRequestsByProject(grouped);
+
+      if (initializedOwnerRequestsRef.current !== ownerUid) {
+        initializedOwnerRequestsRef.current = ownerUid;
+        const nextSeen: Record<string, Set<string>> = {};
+        for (const [projId, list] of Object.entries(grouped)) {
+          nextSeen[projId] = new Set(list.map((r) => r.requesterUid));
         }
+        seenRequestKeysRef.current = nextSeen;
+        return;
+      }
 
+      const newlyArrived: CollabJoinRequest[] = [];
+      const nextSeen: Record<string, Set<string>> = {};
+      for (const [projId, list] of Object.entries(grouped)) {
         const prevSeen = seenRequestKeysRef.current[projId] || new Set<string>();
-        const newlyArrived = requests.filter((r) => !prevSeen.has(r.requesterUid));
-        seenRequestKeysRef.current[projId] = new Set(requests.map((r) => r.requesterUid));
-
-        if (newlyArrived.length > 0 && inviteModalProjectIdRef.current !== projId) {
-          showToast(
-            newlyArrived.length === 1
-              ? `${newlyArrived[0].requesterName} đang xin tham gia dự án "${newlyArrived[0].projectTitle}"`
-              : `Có ${newlyArrived.length} yêu cầu tham gia dự án mới`,
-            'info'
-          );
+        nextSeen[projId] = new Set(list.map((r) => r.requesterUid));
+        if (inviteModalProjectIdRef.current !== projId) {
+          list.forEach((r) => {
+            if (!prevSeen.has(r.requesterUid)) {
+              newlyArrived.push(r);
+            }
+          });
         }
-      })
-    );
+      }
+      seenRequestKeysRef.current = nextSeen;
+
+      if (newlyArrived.length > 0) {
+        showToast(
+          newlyArrived.length === 1
+            ? `${newlyArrived[0].requesterName} đang xin tham gia dự án "${newlyArrived[0].projectTitle}"`
+            : `Có ${newlyArrived.length} yêu cầu tham gia dự án mới`,
+          'info'
+        );
+      }
+    });
 
     return () => {
-      unsubs.forEach((u) => u());
+      unsub();
     };
-  }, [ownedCollabProjectIdsKey, showToast]);
+  }, [currentUser?.uid, ownedCollabProjectIdsKey, showToast]);
 
   const pendingJoinRequestCountsByProject = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -1005,9 +1258,12 @@ export default function App() {
   }, [currentUser?.uid, isSharedView]);
 
   const handleSearchUsersForInvite = useCallback(
-    async (queryText: string): Promise<UserSearchResult[]> => {
+    async (
+      queryText: string,
+      options?: { includeSelf?: boolean }
+    ): Promise<UserSearchResult[]> => {
       if (!currentUser) return [];
-      return searchUsersForInvite(queryText, currentUser.uid);
+      return searchUsersForInvite(queryText, currentUser.uid, options);
     },
     [currentUser?.uid]
   );
@@ -1080,18 +1336,47 @@ export default function App() {
 
         if (projects.length > 0) {
           const fallback = projects[0];
+          const fallbackKey = getVfsStorageKey({
+            isSharedView: false,
+            projectId: fallback.id,
+            userId: currentUser?.uid,
+          });
+          const fallbackVfs =
+            loadVfsWorkspace(fallbackKey) ||
+            createVfsFromTabCodes(fallback.htmlCode, fallback.cssCode || '', fallback.jsCode || '');
+          const legacy = extractLegacyTabCodesFromVfs(fallbackVfs);
           setActiveProject(fallback);
+          hydratedVfsKeyRef.current = fallbackKey;
+          setVfsWorkspace(fallbackVfs);
+          setPreviewVfsSnapshot({
+            nodes: fallbackVfs.nodes,
+            activeHtmlId: fallbackVfs.activePreviewHtmlId,
+          });
+          setPreviewNavHistory([]);
           setProjectTitle(fallback.title);
-          setHtmlCode(fallback.htmlCode);
-          setCssCode(fallback.cssCode || '');
-          setJsCode(fallback.jsCode || '');
+          setHtmlCode(legacy.htmlCode);
+          setCssCode(legacy.cssCode);
+          setJsCode(legacy.jsCode);
           const langs = (fallback.languages && fallback.languages.length > 0
             ? fallback.languages
             : ['html', 'css', 'js']) as ('html' | 'css' | 'js')[];
           setActiveLanguages(langs);
-          updatePreviewSnapshot(fallback.htmlCode, fallback.cssCode || '', fallback.jsCode || '');
+          updatePreviewSnapshot(legacy.htmlCode, legacy.cssCode, legacy.jsCode);
         } else {
+          const blankVfs = createVfsFromTabCodes('', '', '');
           setActiveProject(null);
+          hydratedVfsKeyRef.current = getVfsStorageKey({
+            isSharedView: false,
+            collabProjectId: null,
+            projectId: null,
+            userId: currentUser?.uid,
+          });
+          setVfsWorkspace(blankVfs);
+          setPreviewVfsSnapshot({
+            nodes: blankVfs.nodes,
+            activeHtmlId: blankVfs.activePreviewHtmlId,
+          });
+          setPreviewNavHistory([]);
           setProjectTitle('Dự án chưa đặt tên');
           setHtmlCode('');
           setCssCode('');
@@ -1115,6 +1400,8 @@ export default function App() {
   useEffect(() => {
     const projectId = activeCollabProject?.id;
     const uid = currentUser?.uid;
+    collabVfsInitializedRef.current = false;
+    setPreviewNavHistory([]);
     if (!projectId || !uid || isSharedView) {
       setCollabProviderInstance(null);
       setCollabDocReady(false);
@@ -1127,6 +1414,36 @@ export default function App() {
     let hasAppliedInitialSnapshotPreview = false;
     setCollabDocReady(false);
     setCollabSyncState('connecting');
+    setCollabVfsWorkspace((prev) =>
+      createVfsFromTabCodes('', '', '', { isExplorerOpen: prev.isExplorerOpen })
+    );
+
+    const syncCollabVfs = (
+      nextNodes: Record<string, VfsNode>,
+      isInitialized: boolean,
+      isInitialHydrate = false
+    ): VfsWorkspaceState => {
+      collabVfsInitializedRef.current = isInitialized;
+      const nextVfs = reconcileCollabVfsState(
+        collabVfsWorkspaceRef.current,
+        nextNodes,
+        isInitialHydrate
+      );
+      collabVfsWorkspaceRef.current = nextVfs;
+      setCollabVfsWorkspace(nextVfs);
+      setPreviewNavHistory((prev) =>
+        prev.filter((id) => Boolean(nextNodes[id] && isHtmlFileName(nextNodes[id].name)))
+      );
+      setIsCollabCodeEmpty(isVfsWorkspaceEmpty(nextVfs));
+
+      if (nextVfs.activeFileId && nextNodes[nextVfs.activeFileId]) {
+        const nextTab = getEditorTabForLanguage(
+          getFileLanguageFromName(nextNodes[nextVfs.activeFileId].name)
+        );
+        setActiveTab((prevTab) => (prevTab === nextTab ? prevTab : nextTab));
+      }
+      return nextVfs;
+    };
 
     const initialCanEdit = activeCollabProject.members[uid] !== 'viewer';
     const provider = new CollabProvider({
@@ -1136,15 +1453,11 @@ export default function App() {
       onSnapshotReady: () => {
         if (isCancelled) return;
         setCollabDocReady(true);
-        const snap = provider.getCodeSnapshot();
-        const nextEmpty = !snap.htmlCode && !snap.cssCode && !snap.jsCode;
-        setIsCollabCodeEmpty(nextEmpty);
+        const snapVfs = provider.getVfsNodesSnapshot();
+        const nextVfs = syncCollabVfs(snapVfs.nodes, snapVfs.isInitialized, true);
         if (!hasAppliedInitialSnapshotPreview) {
           hasAppliedInitialSnapshotPreview = true;
-          schedulePreviewAndChecksRef.current(
-            { html: snap.htmlCode, css: snap.cssCode, js: snap.jsCode },
-            true
-          );
+          scheduleVfsPreviewAndChecksRef.current(nextVfs, true);
         }
       },
       onSyncStateChange: (nextState) => {
@@ -1154,18 +1467,14 @@ export default function App() {
           setCollabDocReady(true);
         }
       },
-      onCodeChange: ({ htmlCode: nextHtml, cssCode: nextCss, jsCode: nextJs }) => {
+      onVfsChange: (nextNodes, isInitialized) => {
         if (isCancelled) return;
-        const nextEmpty = !nextHtml && !nextCss && !nextJs;
-        setIsCollabCodeEmpty((prev) => (prev === nextEmpty ? prev : nextEmpty));
-        const shouldRunImmediate = !hasAppliedInitialSnapshotPreview;
-        if (shouldRunImmediate) {
+        const isFirstHydrate = !hasAppliedInitialSnapshotPreview;
+        const nextVfs = syncCollabVfs(nextNodes, isInitialized, isFirstHydrate);
+        if (isFirstHydrate) {
           hasAppliedInitialSnapshotPreview = true;
         }
-        schedulePreviewAndChecksRef.current(
-          { html: nextHtml, css: nextCss, js: nextJs },
-          shouldRunImmediate
-        );
+        scheduleVfsPreviewAndChecksRef.current(nextVfs, isFirstHydrate);
       },
       onRemoteInsert: (inserts) => {
         if (isCancelled || !highlightInsertsRef.current) return;
@@ -1178,6 +1487,7 @@ export default function App() {
           return {
             id: `${now}_${Math.random().toString(36).slice(2, 8)}`,
             tab: ins.tab,
+            fileId: ins.fileId,
             from: ins.from,
             to: ins.to,
             color: matched?.color || '#4F46E5',
@@ -1216,7 +1526,7 @@ export default function App() {
       setCollabDocReady(false);
       void provider.destroy();
     };
-  }, [activeCollabProject?.id, currentUser?.uid, isSharedView]);
+  }, [activeCollabProject?.id, currentUser?.uid, isSharedView, reconcileCollabVfsState]);
 
   // Keep provider edit permission in sync with member role and single-editor lock guard
   useEffect(() => {
@@ -1507,7 +1817,11 @@ export default function App() {
 
   const handleLocalCursorChange = useCallback(
     (tab: EditorTab, anchor: number, head: number) => {
-      const ytext = collabProviderInstance?.getYText(tab);
+      if (!collabProviderInstance) return;
+      const activeFileId = collabVfsWorkspaceRef.current.activeFileId;
+      const ytext = activeFileId
+        ? collabProviderInstance.getFileYText(activeFileId)
+        : collabProviderInstance.getYText(tab);
       if (!ytext) return;
       presenceManagerRef.current?.updateCursor(tab, anchor, head, ytext);
     },
@@ -1713,6 +2027,98 @@ export default function App() {
     }
   }, []);
 
+  const applyVfsPreviewNow = useCallback(
+    (vfs: VfsWorkspaceState, clearErrors = true) => {
+      const previewHtmlNode =
+        (vfs.activePreviewHtmlId ? vfs.nodes[vfs.activePreviewHtmlId] : null) ||
+        pickPrimaryHtmlFile(vfs.nodes);
+      const legacy = extractLegacyTabCodesFromVfs(vfs);
+      const effHtml = previewHtmlNode?.content ?? legacy.htmlCode;
+      setPreviewVfsSnapshot({
+        nodes: vfs.nodes,
+        activeHtmlId: previewHtmlNode?.id ?? vfs.activePreviewHtmlId ?? null,
+      });
+      updatePreviewSnapshot(effHtml, legacy.cssCode, legacy.jsCode, clearErrors);
+    },
+    [updatePreviewSnapshot]
+  );
+
+  const scheduleVfsPreviewAndChecks = useCallback(
+    (vfs: VfsWorkspaceState, immediatePreview = false) => {
+      if (previewTimerRef.current) {
+        clearTimeout(previewTimerRef.current);
+        previewTimerRef.current = null;
+      }
+
+      if (immediatePreview) {
+        applyVfsPreviewNow(vfs, true);
+      } else {
+        previewTimerRef.current = setTimeout(() => {
+          previewTimerRef.current = null;
+          applyVfsPreviewNow(vfs, true);
+        }, 700);
+      }
+
+      if (lintDebounceTimerRef.current) {
+        clearTimeout(lintDebounceTimerRef.current);
+        lintDebounceTimerRef.current = null;
+      }
+      if (lintIdleHandleRef.current !== null && typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
+        (window as any).cancelIdleCallback(lintIdleHandleRef.current);
+        lintIdleHandleRef.current = null;
+      }
+      if (lintFallbackTimerRef.current) {
+        clearTimeout(lintFallbackTimerRef.current);
+        lintFallbackTimerRef.current = null;
+      }
+
+      if (isVfsWorkspaceEmpty(vfs)) {
+        setStaticIssues((prev) => (prev.length === 0 ? prev : []));
+        return;
+      }
+
+      lintDebounceTimerRef.current = setTimeout(() => {
+        lintDebounceTimerRef.current = null;
+        const runLint = () => {
+          lintIdleHandleRef.current = null;
+          lintFallbackTimerRef.current = null;
+          const allFiles = listAllFiles(vfs.nodes);
+          const combined: StaticIssue[] = [];
+          const seen = new Set<string>();
+          for (const { node, path } of allFiles) {
+            const lang = getFileLanguageFromName(node.name);
+            const rawIssues =
+              lang === 'html'
+                ? lintHtmlCode(node.content || '')
+                : lang === 'css'
+                ? lintCssCode(node.content || '')
+                : [];
+            for (const issue of rawIssues) {
+              const dedupKey = `${path}:${issue.tab}:${issue.line}:${issue.col}:${issue.ruleId}:${issue.message}`;
+              if (seen.has(dedupKey)) continue;
+              seen.add(dedupKey);
+              combined.push({
+                ...issue,
+                id: `${path}:${issue.id}`,
+                filePath: path,
+              });
+            }
+          }
+          setStaticIssues(combined);
+        };
+        if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+          lintIdleHandleRef.current = (window as any).requestIdleCallback(runLint, { timeout: 500 });
+        } else {
+          lintFallbackTimerRef.current = setTimeout(runLint, 120);
+        }
+      }, 450);
+    },
+    [applyVfsPreviewNow]
+  );
+
+  const scheduleVfsPreviewAndChecksRef = useRef(scheduleVfsPreviewAndChecks);
+  scheduleVfsPreviewAndChecksRef.current = scheduleVfsPreviewAndChecks;
+
   const schedulePreviewAndChecks = useCallback(
     (rawCodes: { html: string; css: string; js: string }, immediatePreview = false) => {
       const eff = getEffectivePreviewCodes(
@@ -1785,35 +2191,57 @@ export default function App() {
     return () => cancelScheduledPreviewAndChecks();
   }, [cancelScheduledPreviewAndChecks]);
 
-  // Real-time preview (~700ms debounce) & idle static checks for personal mode or tab-visibility updates
+  // Real-time preview (~700ms debounce) & idle static checks for VFS (Personal + Collab) or Shared mode
   useEffect(() => {
-    if (activeCollabProject && !isSharedView) {
-      if (collabProviderRef.current) {
-        schedulePreviewAndChecks(getLiveCodes());
-      }
+    if (isCollabMode) {
+      return;
+    }
+    if (isVfsMode) {
+      scheduleVfsPreviewAndChecks(vfsWorkspace);
       return;
     }
     schedulePreviewAndChecks({ html: htmlCode, css: cssCode, js: jsCode });
   }, [
-    activeCollabProject,
+    isCollabMode,
     isSharedView,
+    isVfsMode,
+    vfsWorkspace,
     htmlCode,
     cssCode,
     jsCode,
-    activeLanguages,
-    runHiddenTabs,
-    getLiveCodes,
     schedulePreviewAndChecks,
+    scheduleVfsPreviewAndChecks,
   ]);
 
-  const isPreviewEmpty =
-    !previewSnapshot.html && !previewSnapshot.css && !previewSnapshot.js;
+  // Persist VFS workspace in localStorage & keep legacy html/css/js synced for Cloud Save / single-HTML download
+  useEffect(() => {
+    if (!isVfsMode || isCollabMode || authLoading) return;
+    if (currentVfsStorageKey && hydratedVfsKeyRef.current === currentVfsStorageKey) {
+      saveVfsWorkspace(currentVfsStorageKey, vfsWorkspace);
+    }
+    const legacy = extractLegacyTabCodesFromVfs(vfsWorkspace);
+    setHtmlCode((prev) => (prev === legacy.htmlCode ? prev : legacy.htmlCode));
+    setCssCode((prev) => (prev === legacy.cssCode ? prev : legacy.cssCode));
+    setJsCode((prev) => (prev === legacy.jsCode ? prev : legacy.jsCode));
+  }, [isVfsMode, isCollabMode, authLoading, currentVfsStorageKey, vfsWorkspace]);
+
+  const isPreviewEmpty = isVfsMode
+    ? !compiledPreview.srcDoc
+    : !previewSnapshot.html && !previewSnapshot.css && !previewSnapshot.js;
 
   const resetToBlankEditor = useCallback(() => {
     cancelScheduledPreviewAndChecks();
+    const blankVfs = createVfsFromTabCodes('', '', '');
     setActiveCollabProject(null);
     setActiveProject(null);
     setProjectTitle('Dự án chưa đặt tên');
+    setVfsWorkspace(blankVfs);
+    setPreviewVfsSnapshot({
+      nodes: blankVfs.nodes,
+      activeHtmlId: blankVfs.activePreviewHtmlId,
+    });
+    setPreviewNavHistory([]);
+    hasGuestEditedVfsRef.current = false;
     setHtmlCode('');
     setCssCode('');
     setJsCode('');
@@ -1828,39 +2256,23 @@ export default function App() {
     setHasUnsavedChanges(false);
   }, [cancelScheduledPreviewAndChecks, updatePreviewSnapshot]);
 
-  // On guest startup, preserve previous non-empty session scratch code as a draft in "Bản nháp gần nhất" (FIFO max 5)
+  // Load saved guest drafts list without wiping current persisted VFS workspace
   useEffect(() => {
     if (authLoading || currentUser || isSharedView) return;
     if (hasCapturedGuestDraftRef.current) return;
     hasCapturedGuestDraftRef.current = true;
-
-    const { capturedDraft, drafts } = capturePreviousGuestDraftOnStartup();
-    setGuestDrafts(drafts);
-    if (capturedDraft) {
-      showToast('Đã lưu bản nháp của phiên trước trong mục Dự án', 'info', {
-        durationMs: 4500,
-      });
-    }
-  }, [authLoading, currentUser, isSharedView, showToast]);
-
-  // Guest local storage scratch auto-save (only after auth resolved and when code is non-empty)
-  useEffect(() => {
-    if (authLoading || currentUser || isSharedView || activeCollabProject || activeProject) return;
-    if (htmlCode || cssCode || jsCode) {
-      localStorage.setItem(
-        STORAGE_KEYS.TABS_CODE,
-        JSON.stringify({ htmlCode, cssCode, jsCode, title: projectTitle })
-      );
-    } else {
-      localStorage.removeItem(STORAGE_KEYS.TABS_CODE);
-    }
-  }, [authLoading, htmlCode, cssCode, jsCode, projectTitle, currentUser, isSharedView, activeCollabProject, activeProject]);
+    setGuestDrafts(getGuestDrafts());
+  }, [authLoading, currentUser, isSharedView]);
 
   // Track unsaved changes when editing scratch code outside any saved project
   useEffect(() => {
     if (authLoading || activeProject || activeCollabProject || isSharedView) return;
-    setHasUnsavedChanges(!isCodeEmpty);
-  }, [authLoading, activeProject, activeCollabProject, isSharedView, isCodeEmpty]);
+    if (isVfsMode) {
+      setHasUnsavedChanges(hasGuestEditedVfsRef.current && !isCodeEmpty);
+    } else {
+      setHasUnsavedChanges(!isCodeEmpty);
+    }
+  }, [authLoading, activeProject, activeCollabProject, isSharedView, isVfsMode, isCodeEmpty]);
 
   // Cloud Auto-save to Firestore for logged in personal projects (debounce ~2s)
   useEffect(() => {
@@ -1938,6 +2350,8 @@ export default function App() {
     const currentUid = currentUser?.uid || null;
     const prevUid = prevUserRef.current;
     prevUserRef.current = currentUid;
+    const isFirstAuthResolution = !hasResolvedInitialAuthRef.current;
+    hasResolvedInitialAuthRef.current = true;
 
     const pendingInvite = getPendingCollabInvite();
 
@@ -1949,7 +2363,25 @@ export default function App() {
       return;
     }
 
-    // Logged In from Guest
+    // Initial page load while already signed in: hydrate user's projects & persisted scratch VFS
+    if (isFirstAuthResolution && currentUid) {
+      const userScratchKey = getVfsStorageKey({
+        isSharedView: false,
+        collabProjectId: null,
+        projectId: null,
+        userId: currentUid,
+      });
+      const savedUserVfs = loadVfsWorkspace(userScratchKey);
+      hydratedVfsKeyRef.current = userScratchKey;
+      if (savedUserVfs) {
+        setVfsWorkspace(savedUserVfs);
+        applyVfsPreviewNow(savedUserVfs, true);
+      }
+      loadUserProjectsAndLastActive(currentUid);
+      return;
+    }
+
+    // Logged In from Guest mid-session
     if (currentUid && !prevUid) {
       if (pendingInvite) {
         loadUserProjectsAndLastActive(currentUid);
@@ -1959,11 +2391,30 @@ export default function App() {
         setPendingJoinWaitState(null);
         setIsJoinByCodeModalOpen(true);
       } else {
-        const hasGuestWork = Boolean(htmlCode.trim() || cssCode.trim() || jsCode.trim());
+        const live = extractLegacyTabCodesFromVfs(vfsWorkspaceRef.current);
+        const hasGuestWork =
+          hasGuestEditedVfsRef.current &&
+          Boolean(live.htmlCode.trim() || live.cssCode.trim() || live.jsCode.trim());
         if (hasGuestWork) {
-          guestCodeSnapshotRef.current = { html: htmlCode, css: cssCode, js: jsCode };
+          guestCodeSnapshotRef.current = {
+            html: live.htmlCode,
+            css: live.cssCode,
+            js: live.jsCode,
+          };
           setIsGuestPromptOpen(true);
         } else {
+          const userScratchKey = getVfsStorageKey({
+            isSharedView: false,
+            collabProjectId: null,
+            projectId: null,
+            userId: currentUid,
+          });
+          const savedUserVfs = loadVfsWorkspace(userScratchKey);
+          hydratedVfsKeyRef.current = userScratchKey;
+          if (savedUserVfs) {
+            setVfsWorkspace(savedUserVfs);
+            applyVfsPreviewNow(savedUserVfs, true);
+          }
           loadUserProjectsAndLastActive(currentUid);
         }
       }
@@ -1974,9 +2425,17 @@ export default function App() {
       setProjects(guestProjects);
       setCollabProjects([]);
       setRecentProjects([]);
+      const guestKey = getVfsStorageKey({
+        isSharedView: false,
+        collabProjectId: null,
+        projectId: null,
+        userId: null,
+      });
+      hydratedVfsKeyRef.current = guestKey;
       resetToBlankEditor();
       localStorage.removeItem(STORAGE_KEYS.TABS_CODE);
       localStorage.removeItem(STORAGE_KEYS.LEGACY_CODE);
+      if (guestKey) localStorage.removeItem(guestKey);
     }
   }, [currentUser, authLoading, isSharedView]);
 
@@ -2042,9 +2501,21 @@ export default function App() {
         jsCode: snap.js || jsCode,
         authorEmail: formatPublicEmailOrUsername(currentUser.email) || undefined,
       });
+      const guestVfsCopy = { ...vfsWorkspaceRef.current };
+      const projVfsKey = getVfsStorageKey({
+        isSharedView: false,
+        projectId: newProj.id,
+        userId: currentUser.uid,
+      });
+      saveVfsWorkspace(projVfsKey, guestVfsCopy);
+      hydratedVfsKeyRef.current = projVfsKey;
+      hasGuestEditedVfsRef.current = false;
+
       const updatedList = await getUserProjects(currentUser.uid);
       setProjects(updatedList);
       setActiveProject(newProj);
+      setVfsWorkspace(guestVfsCopy);
+      applyVfsPreviewNow(guestVfsCopy, true);
       setProjectTitle(newProj.title);
       setHtmlCode(newProj.htmlCode);
       setCssCode(newProj.cssCode || '');
@@ -2059,6 +2530,8 @@ export default function App() {
       localStorage.setItem(`${STORAGE_KEYS.LAST_PROJECT_PREFIX}${currentUser.uid}`, newProj.id);
       localStorage.removeItem(STORAGE_KEYS.TABS_CODE);
       localStorage.removeItem(STORAGE_KEYS.LEGACY_CODE);
+      const guestScratchKey = getVfsStorageKey({ isSharedView: false, userId: null });
+      if (guestScratchKey) localStorage.removeItem(guestScratchKey);
       setCloudSaveStatus('saved');
       setHasUnsavedChanges(false);
       showToast('Đã lưu mã từ phiên khách thành dự án mới');
@@ -2155,13 +2628,27 @@ export default function App() {
   // Select personal project from panel
   const handleSelectProject = useCallback(
     (project: Project) => {
+      const projVfsKey = getVfsStorageKey({
+        isSharedView: false,
+        projectId: project.id,
+        userId: currentUser?.uid,
+      });
+      const restoredVfs =
+        loadVfsWorkspace(projVfsKey) ||
+        createVfsFromTabCodes(project.htmlCode, project.cssCode || '', project.jsCode || '');
+      const legacy = extractLegacyTabCodesFromVfs(restoredVfs);
+
       setActiveCollabProject(null);
       setActiveProject(project);
       setActiveTemplateId(undefined);
       setProjectTitle(project.title);
-      setHtmlCode(project.htmlCode);
-      setCssCode(project.cssCode || '');
-      setJsCode(project.jsCode || '');
+      hydratedVfsKeyRef.current = projVfsKey;
+      setVfsWorkspace(restoredVfs);
+      setPreviewNavHistory([]);
+      hasGuestEditedVfsRef.current = false;
+      setHtmlCode(legacy.htmlCode);
+      setCssCode(legacy.cssCode);
+      setJsCode(legacy.jsCode);
       const viewSettings = loadTabViewSettings(
         getTabViewStorageKey({ isSharedView: false, projectId: project.id, userId: currentUser?.uid }),
         normalizeLanguages(project.languages)
@@ -2171,12 +2658,7 @@ export default function App() {
       if (!viewSettings.languages.includes(activeTab)) {
         setActiveTab('html');
       }
-      const eff = getEffectivePreviewCodes(
-        { html: project.htmlCode, css: project.cssCode || '', js: project.jsCode || '' },
-        viewSettings.languages,
-        viewSettings.runHiddenTabs
-      );
-      updatePreviewSnapshot(eff.html, eff.css, eff.js);
+      applyVfsPreviewNow(restoredVfs, true);
       setCloudSaveStatus('idle');
       setHasUnsavedChanges(false);
       if (currentUser) {
@@ -2192,7 +2674,7 @@ export default function App() {
         localStorage.setItem('coderlive_last_guest_project', project.id);
       }
     },
-    [activeTab, currentUser, updatePreviewSnapshot]
+    [activeTab, currentUser, applyVfsPreviewNow]
   );
 
   // Select collaborative team project (CollabProvider streams Y.Doc state live; visible tabs stay local per user)
@@ -2249,6 +2731,7 @@ export default function App() {
 
   const handleRestoreGuestDraft = useCallback(
     (draft: GuestDraft) => {
+      const nextVfs = createVfsFromTabCodes(draft.htmlCode, draft.cssCode, draft.jsCode);
       setActiveCollabProject(null);
       setActiveProject(null);
       setActiveTemplateId(undefined);
@@ -2257,6 +2740,9 @@ export default function App() {
           ? draft.title
           : 'Dự án chưa đặt tên'
       );
+      setVfsWorkspace(nextVfs);
+      setPreviewNavHistory([]);
+      hasGuestEditedVfsRef.current = true;
       setHtmlCode(draft.htmlCode);
       setCssCode(draft.cssCode);
       setJsCode(draft.jsCode);
@@ -2264,18 +2750,13 @@ export default function App() {
       setActiveLanguages(langs);
       setRunHiddenTabs({ css: true, js: true });
       setActiveTab('html');
-      const eff = getEffectivePreviewCodes(
-        { html: draft.htmlCode, css: draft.cssCode, js: draft.jsCode },
-        langs,
-        { css: true, js: true }
-      );
-      updatePreviewSnapshot(eff.html, eff.css, eff.js, true);
+      applyVfsPreviewNow(nextVfs, true);
       setRefreshTrigger((prev) => prev + 1);
       setCloudSaveStatus('idle');
       setHasUnsavedChanges(Boolean(draft.htmlCode || draft.cssCode || draft.jsCode));
       showToast(`Đã khôi phục bản nháp "${draft.title}"`);
     },
-    [updatePreviewSnapshot, showToast]
+    [applyVfsPreviewNow, showToast]
   );
 
   const handleDeleteGuestDraft = useCallback(
@@ -2294,7 +2775,23 @@ export default function App() {
       return;
     }
     try {
-      const created = await convertPersonalToCollabProject(currentUser, personalProj);
+      const projVfsKey = getVfsStorageKey({
+        isSharedView: false,
+        projectId: personalProj.id,
+        userId: currentUser.uid,
+      });
+      const sourceVfs =
+        loadVfsWorkspace(projVfsKey) ||
+        createVfsFromTabCodes(
+          personalProj.htmlCode,
+          personalProj.cssCode || '',
+          personalProj.jsCode || ''
+        );
+      const created = await convertPersonalToCollabProject(
+        currentUser,
+        personalProj,
+        sourceVfs.nodes
+      );
       await handleSelectCollabProject(created);
       setIsProjectsPanelOpen(false);
       setPendingRemovePersonalAfterConvert(personalProj);
@@ -2361,6 +2858,9 @@ export default function App() {
         if (!currentUser) {
           throw new Error('Vui lòng đăng nhập để tạo dự án nhóm');
         }
+        const initialCollabVfsNodes = fromScratch
+          ? vfsWorkspaceRef.current.nodes
+          : createVfsFromTabCodes(minimalHtml, cssStarter, jsStarter).nodes;
         const newCollab = await createCollabProject(currentUser, {
           title: formData.title,
           description: formData.description,
@@ -2368,6 +2868,7 @@ export default function App() {
           htmlCode: minimalHtml,
           cssCode: cssStarter,
           jsCode: jsStarter,
+          vfsNodes: initialCollabVfsNodes,
           singleEditorPerAccount: formData.singleEditorPerAccount,
         });
         await handleSelectCollabProject(newCollab);
@@ -2379,6 +2880,7 @@ export default function App() {
       }
 
       try {
+        const currentVfsCopy = fromScratch ? { ...vfsWorkspaceRef.current } : null;
         const newProj = await saveProject(targetUserId, {
           title: formData.title,
           description: formData.description,
@@ -2388,6 +2890,18 @@ export default function App() {
           jsCode: jsStarter,
           authorEmail: formatPublicEmailOrUsername(currentUser?.email) || undefined,
         });
+
+        const newProjVfsKey = getVfsStorageKey({
+          isSharedView: false,
+          projectId: newProj.id,
+          userId: currentUser?.uid,
+        });
+        saveVfsWorkspace(
+          newProjVfsKey,
+          currentVfsCopy || createVfsFromTabCodes(minimalHtml, cssStarter, jsStarter)
+        );
+        hydratedVfsKeyRef.current = newProjVfsKey;
+        hasGuestEditedVfsRef.current = false;
 
         let updatedList: Project[] = [];
         if (currentUser) {
@@ -2832,9 +3346,897 @@ export default function App() {
     });
   }, []);
 
-  // Nhảy tới đúng tab, dòng và cột khi bấm vào lỗi hoặc vấn đề
+  // Virtual File System handlers (Personal/Scratch local state & Team Project CRDT state)
+  const handleVfsToggleExplorer = useCallback(() => {
+    if (isCollabMode) {
+      setCollabVfsWorkspace((prev) => ({
+        ...prev,
+        isExplorerOpen: !prev.isExplorerOpen,
+      }));
+      return;
+    }
+    setVfsWorkspace((prev) => ({
+      ...prev,
+      isExplorerOpen: !prev.isExplorerOpen,
+    }));
+  }, [isCollabMode]);
+
+  const handleVfsSelectFile = useCallback(
+    (fileId: string) => {
+      const applySelect = (prev: VfsWorkspaceState): VfsWorkspaceState => {
+        const node = prev.nodes[fileId];
+        if (!node || node.type !== 'file') return prev;
+        const nextOpen = prev.openFileIds.includes(fileId)
+          ? prev.openFileIds
+          : [...prev.openFileIds, fileId];
+        const isHtml = isHtmlFileName(node.name);
+        const nextPreviewId = isHtml ? fileId : prev.activePreviewHtmlId;
+        const nextState: VfsWorkspaceState = {
+          ...prev,
+          activeFileId: fileId,
+          openFileIds: nextOpen,
+          activePreviewHtmlId: nextPreviewId,
+        };
+        if (isHtml && prev.activePreviewHtmlId !== fileId) {
+          setPreviewNavHistory([]);
+          scheduleVfsPreviewAndChecks(nextState, true);
+        }
+        return nextState;
+      };
+
+      if (isCollabMode) {
+        setCollabVfsWorkspace((prev) => {
+          const nextState = applySelect(prev);
+          const node = nextState.nodes[fileId];
+          if (node && node.type === 'file') {
+            setActiveTab(getEditorTabForLanguage(getFileLanguageFromName(node.name)));
+          }
+          return nextState;
+        });
+        return;
+      }
+
+      setVfsWorkspace(applySelect);
+    },
+    [isCollabMode, scheduleVfsPreviewAndChecks]
+  );
+
+  const handleVfsCloseOpenFile = useCallback(
+    (fileId: string) => {
+      const applyClose = (prev: VfsWorkspaceState): VfsWorkspaceState => {
+        const idx = prev.openFileIds.indexOf(fileId);
+        if (idx === -1) return prev;
+        const nextOpen = prev.openFileIds.filter((id) => id !== fileId);
+        let nextActive = prev.activeFileId;
+        if (prev.activeFileId === fileId) {
+          nextActive = nextOpen[idx] || nextOpen[idx - 1] || nextOpen[0] || null;
+        }
+        return {
+          ...prev,
+          openFileIds: nextOpen,
+          activeFileId: nextActive,
+        };
+      };
+
+      if (isCollabMode) {
+        setCollabVfsWorkspace((prev) => {
+          const nextState = applyClose(prev);
+          if (nextState.activeFileId && nextState.nodes[nextState.activeFileId]) {
+            setActiveTab(
+              getEditorTabForLanguage(
+                getFileLanguageFromName(nextState.nodes[nextState.activeFileId].name)
+              )
+            );
+          }
+          return nextState;
+        });
+        return;
+      }
+
+      setVfsWorkspace(applyClose);
+    },
+    [isCollabMode]
+  );
+
+  const handleVfsCodeChange = useCallback(
+    (fileId: string, content: string) => {
+      templateReplaceUndoRef.current = null;
+      if (isCollabMode) {
+        if (isEditorReadOnly) return;
+        collabProviderRef.current?.setFileCode(fileId, content);
+        return;
+      }
+      hasGuestEditedVfsRef.current = true;
+      setVfsWorkspace((prev) => {
+        const existing = prev.nodes[fileId];
+        if (!existing || existing.type !== 'file') return prev;
+        if (existing.content === content) return prev;
+        return {
+          ...prev,
+          nodes: {
+            ...prev.nodes,
+            [fileId]: {
+              ...existing,
+              content,
+              updatedAt: Date.now(),
+            },
+          },
+        };
+      });
+    },
+    [isCollabMode, isEditorReadOnly]
+  );
+
+  const handleVfsToggleFolder = useCallback(
+    (folderId: string) => {
+      const applyToggle = (prev: VfsWorkspaceState): VfsWorkspaceState => ({
+        ...prev,
+        expandedFolderIds: {
+          ...prev.expandedFolderIds,
+          [folderId]: !prev.expandedFolderIds[folderId],
+        },
+      });
+
+      if (isCollabMode) {
+        setCollabVfsWorkspace(applyToggle);
+        return;
+      }
+      setVfsWorkspace(applyToggle);
+    },
+    [isCollabMode]
+  );
+
+  const handleVfsCreateNode = useCallback(
+    (
+      parentId: string | null,
+      type: VfsNodeType,
+      rawName: string
+    ): { ok: boolean; error?: string; id?: string } => {
+      if (isCollabMode) {
+        if (isEditorReadOnly) {
+          return { ok: false, error: 'Bạn đang ở chế độ chỉ xem, không thể tạo tệp hoặc thư mục.' };
+        }
+        const provider = collabProviderRef.current;
+        if (!provider) {
+          return { ok: false, error: 'Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.' };
+        }
+        const res = provider.createVfsNodeAtPath(parentId, type, rawName);
+        if (!res.ok) {
+          return { ok: false, error: res.error };
+        }
+
+        templateReplaceUndoRef.current = null;
+        const latestNodes = provider.getVfsNodesSnapshot().nodes;
+        const current = collabVfsWorkspaceRef.current;
+        const isHtml = type === 'file' && isHtmlFileName(res.finalName);
+        const nextOpen =
+          type === 'file' && !current.openFileIds.includes(res.id)
+            ? [...current.openFileIds, res.id]
+            : current.openFileIds;
+        const nextActiveFile = type === 'file' ? res.id : current.activeFileId;
+        const nextPreviewHtmlId = isHtml
+          ? res.id
+          : current.activePreviewHtmlId || pickPrimaryHtmlFile(latestNodes)?.id || null;
+
+        const nextState: VfsWorkspaceState = {
+          ...current,
+          nodes: latestNodes,
+          expandedFolderIds: {
+            ...current.expandedFolderIds,
+            ...res.expandedFolderIds,
+          },
+          openFileIds: nextOpen,
+          activeFileId: nextActiveFile,
+          activePreviewHtmlId: nextPreviewHtmlId,
+        };
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+        setIsCollabCodeEmpty(isVfsWorkspaceEmpty(nextState));
+
+        if (type === 'file') {
+          const createdNode = latestNodes[res.id];
+          if (createdNode) {
+            setActiveTab(getEditorTabForLanguage(getFileLanguageFromName(createdNode.name)));
+          }
+          if (isHtml) setPreviewNavHistory([]);
+          scheduleVfsPreviewAndChecks(nextState, true);
+        }
+        showToast(
+          type === 'folder'
+            ? `Đã tạo thư mục "${res.finalName}"`
+            : `Đã tạo tệp "${res.finalName}"`,
+          'success'
+        );
+        return { ok: true, id: res.id };
+      }
+
+      const current = vfsWorkspaceRef.current;
+      const result = createNodesAtPath(current.nodes, parentId, type, rawName);
+      if (!result.ok) {
+        return { ok: false, error: result.error };
+      }
+
+      hasGuestEditedVfsRef.current = true;
+      templateReplaceUndoRef.current = null;
+
+      const nextNodes = result.nodes;
+      const nextExpanded = {
+        ...current.expandedFolderIds,
+        ...result.expandedFolderIds,
+      };
+      const nextOpen =
+        type === 'file' && !current.openFileIds.includes(result.targetId)
+          ? [...current.openFileIds, result.targetId]
+          : current.openFileIds;
+      const nextActiveFile = type === 'file' ? result.targetId : current.activeFileId;
+      const isHtml = type === 'file' && isHtmlFileName(result.finalName);
+      const nextPreviewHtmlId = isHtml
+        ? result.targetId
+        : current.activePreviewHtmlId || pickPrimaryHtmlFile(nextNodes)?.id || null;
+
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        nodes: nextNodes,
+        expandedFolderIds: nextExpanded,
+        openFileIds: nextOpen,
+        activeFileId: nextActiveFile,
+        activePreviewHtmlId: nextPreviewHtmlId,
+      };
+
+      setVfsWorkspace(nextState);
+      if (type === 'file') {
+        if (isHtml) setPreviewNavHistory([]);
+        scheduleVfsPreviewAndChecks(nextState, true);
+      }
+      showToast(
+        type === 'folder'
+          ? `Đã tạo thư mục "${result.finalName}"`
+          : `Đã tạo tệp "${result.finalName}"`,
+        'success'
+      );
+      return { ok: true, id: result.targetId };
+    },
+    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const handleVfsImportFiles = useCallback(
+    (
+      files: ImportedVfsFileItem[],
+      targetParentId: string | null
+    ): { ok: boolean; count: number; error?: string } => {
+      if (!files || files.length === 0) {
+        return { ok: false, count: 0, error: 'Chưa chọn tệp nào.' };
+      }
+
+      if (isCollabMode) {
+        if (isEditorReadOnly) {
+          const msg = 'Bạn đang ở chế độ chỉ xem, không thể thêm tệp.';
+          showToast(msg, 'warning');
+          return { ok: false, count: 0, error: msg };
+        }
+        const provider = collabProviderRef.current;
+        if (!provider) {
+          const msg = 'Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.';
+          showToast(msg, 'warning');
+          return { ok: false, count: 0, error: msg };
+        }
+        const prevNodes = collabVfsWorkspaceRef.current.nodes;
+        const res = provider.importVfsFiles(files, targetParentId);
+        if (!res.ok) {
+          const msg = res.error || 'Không thể nhập tệp.';
+          showToast(msg, 'warning');
+          return { ok: false, count: 0, error: msg };
+        }
+
+        templateReplaceUndoRef.current = null;
+        const latestNodes = provider.getVfsNodesSnapshot().nodes;
+        const current = collabVfsWorkspaceRef.current;
+        const nextOpen = [...current.openFileIds];
+        if (res.firstImportedId && !nextOpen.includes(res.firstImportedId)) {
+          nextOpen.push(res.firstImportedId);
+        }
+        for (const [id, node] of Object.entries(latestNodes)) {
+          if (node.type === 'file' && !prevNodes[id] && !nextOpen.includes(id)) {
+            nextOpen.push(id);
+          }
+        }
+
+        const nextActiveFile = res.firstImportedId || current.activeFileId;
+        const nextPreviewHtmlId =
+          res.firstImportedHtmlId ||
+          current.activePreviewHtmlId ||
+          pickPrimaryHtmlFile(latestNodes)?.id ||
+          null;
+
+        const nextState: VfsWorkspaceState = {
+          ...current,
+          nodes: latestNodes,
+          expandedFolderIds: {
+            ...current.expandedFolderIds,
+            ...res.expandedFolderIds,
+          },
+          openFileIds: nextOpen,
+          activeFileId: nextActiveFile,
+          activePreviewHtmlId: nextPreviewHtmlId,
+        };
+        if (res.firstImportedHtmlId) setPreviewNavHistory([]);
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+        setIsCollabCodeEmpty(isVfsWorkspaceEmpty(nextState));
+        if (nextActiveFile && latestNodes[nextActiveFile]) {
+          setActiveTab(
+            getEditorTabForLanguage(getFileLanguageFromName(latestNodes[nextActiveFile].name))
+          );
+        }
+        scheduleVfsPreviewAndChecks(nextState, true);
+        showToast(`Đã thêm ${res.count} tệp vào dự án`, 'success');
+        return { ok: true, count: res.count };
+      }
+
+      const current = vfsWorkspaceRef.current;
+      let nextNodes = { ...current.nodes };
+      let nextExpanded = { ...current.expandedFolderIds };
+      const nextOpen = [...current.openFileIds];
+      let firstImportedId: string | null = null;
+      let firstImportedHtmlId: string | null = null;
+      let importedCount = 0;
+
+      for (const item of files) {
+        const pathInput = item.relativePath && item.relativePath.trim() ? item.relativePath : item.name;
+        const res = createNodesAtPath(nextNodes, targetParentId, 'file', pathInput, {
+          contentOverride: item.content,
+          overwriteExistingFile: true,
+        });
+        if (!res.ok) continue;
+
+        nextNodes = res.nodes;
+        nextExpanded = { ...nextExpanded, ...res.expandedFolderIds };
+        if (!nextOpen.includes(res.targetId)) {
+          nextOpen.push(res.targetId);
+        }
+        if (!firstImportedId) firstImportedId = res.targetId;
+        if (!firstImportedHtmlId && isHtmlFileName(res.finalName)) {
+          firstImportedHtmlId = res.targetId;
+        }
+        importedCount += 1;
+      }
+
+      if (importedCount === 0) {
+        showToast('Không thể nhập tệp (tên tệp không hợp lệ hoặc bị trùng thư mục)', 'warning');
+        return { ok: false, count: 0, error: 'Không thể nhập tệp.' };
+      }
+
+      hasGuestEditedVfsRef.current = true;
+      templateReplaceUndoRef.current = null;
+
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        nodes: nextNodes,
+        expandedFolderIds: nextExpanded,
+        openFileIds: nextOpen,
+        activeFileId: firstImportedId || current.activeFileId,
+        activePreviewHtmlId:
+          firstImportedHtmlId ||
+          current.activePreviewHtmlId ||
+          pickPrimaryHtmlFile(nextNodes)?.id ||
+          null,
+      };
+
+      if (firstImportedHtmlId) setPreviewNavHistory([]);
+      setVfsWorkspace(nextState);
+      scheduleVfsPreviewAndChecks(nextState, true);
+      showToast(`Đã thêm ${importedCount} tệp vào dự án`, 'success');
+      return { ok: true, count: importedCount };
+    },
+    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const handleVfsRenameNode = useCallback(
+    (nodeId: string, rawNewName: string): { ok: boolean; error?: string } => {
+      if (isCollabMode) {
+        if (isEditorReadOnly) {
+          return { ok: false, error: 'Bạn đang ở chế độ chỉ xem, không thể đổi tên.' };
+        }
+        const provider = collabProviderRef.current;
+        if (!provider) {
+          return { ok: false, error: 'Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.' };
+        }
+        const res = provider.renameVfsNode(nodeId, rawNewName);
+        if (!res.ok) {
+          return { ok: false, error: res.error };
+        }
+
+        templateReplaceUndoRef.current = null;
+        const latestNodes = provider.getVfsNodesSnapshot().nodes;
+        const current = collabVfsWorkspaceRef.current;
+        const nextPreviewHtmlId =
+          current.activePreviewHtmlId &&
+          latestNodes[current.activePreviewHtmlId] &&
+          isHtmlFileName(latestNodes[current.activePreviewHtmlId].name)
+            ? current.activePreviewHtmlId
+            : pickPrimaryHtmlFile(latestNodes)?.id || null;
+
+        const nextState: VfsWorkspaceState = {
+          ...current,
+          nodes: latestNodes,
+          activePreviewHtmlId: nextPreviewHtmlId,
+        };
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+        if (nextState.activeFileId === nodeId && latestNodes[nodeId]?.type === 'file') {
+          setActiveTab(getEditorTabForLanguage(getFileLanguageFromName(latestNodes[nodeId].name)));
+        }
+        scheduleVfsPreviewAndChecks(nextState, true);
+        showToast(`Đã đổi tên thành "${res.name || rawNewName.trim()}"`, 'success');
+        return { ok: true };
+      }
+
+      const current = vfsWorkspaceRef.current;
+      const target = current.nodes[nodeId];
+      if (!target) return { ok: false, error: 'Không tìm thấy mục cần đổi tên.' };
+
+      const validation = validateNodeName(
+        current.nodes,
+        rawNewName,
+        target.parentId,
+        nodeId
+      );
+      if (!validation.valid) {
+        return { ok: false, error: validation.error };
+      }
+
+      hasGuestEditedVfsRef.current = true;
+      templateReplaceUndoRef.current = null;
+
+      const nextNodes = {
+        ...current.nodes,
+        [nodeId]: {
+          ...target,
+          name: validation.name,
+          updatedAt: Date.now(),
+        },
+      };
+      const nextPreviewHtmlId =
+        current.activePreviewHtmlId &&
+        nextNodes[current.activePreviewHtmlId] &&
+        isHtmlFileName(nextNodes[current.activePreviewHtmlId].name)
+          ? current.activePreviewHtmlId
+          : pickPrimaryHtmlFile(nextNodes)?.id || null;
+
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        nodes: nextNodes,
+        activePreviewHtmlId: nextPreviewHtmlId,
+      };
+
+      setVfsWorkspace(nextState);
+      scheduleVfsPreviewAndChecks(nextState, true);
+      showToast(`Đã đổi tên thành "${validation.name}"`, 'success');
+      return { ok: true };
+    },
+    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const handleVfsMoveNode = useCallback(
+    (nodeId: string, targetParentId: string | null): { ok: boolean; error?: string } => {
+      if (isCollabMode) {
+        if (isEditorReadOnly) {
+          return { ok: false, error: 'Bạn đang ở chế độ chỉ xem, không thể di chuyển.' };
+        }
+        const provider = collabProviderRef.current;
+        if (!provider) {
+          return { ok: false, error: 'Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.' };
+        }
+        const res = provider.moveVfsNode(nodeId, targetParentId);
+        if (!res.ok) {
+          return { ok: false, error: res.error };
+        }
+
+        templateReplaceUndoRef.current = null;
+        const latestNodes = provider.getVfsNodesSnapshot().nodes;
+        const current = collabVfsWorkspaceRef.current;
+        const normalizedParent = targetParentId || null;
+        const nextState: VfsWorkspaceState = {
+          ...current,
+          nodes: latestNodes,
+          expandedFolderIds: {
+            ...current.expandedFolderIds,
+            ...(normalizedParent ? { [normalizedParent]: true } : {}),
+          },
+        };
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+        scheduleVfsPreviewAndChecks(nextState, true);
+        if (res.name) {
+          showToast(`Đã di chuyển "${res.name}"`, 'success');
+        }
+        return { ok: true };
+      }
+
+      const current = vfsWorkspaceRef.current;
+      const target = current.nodes[nodeId];
+      if (!target) return { ok: false, error: 'Không tìm thấy mục cần di chuyển.' };
+
+      const normalizedParent = targetParentId || null;
+      if ((target.parentId || null) === normalizedParent) {
+        return { ok: true };
+      }
+      if (target.type === 'folder' && isDescendantOrSelf(current.nodes, nodeId, normalizedParent)) {
+        return { ok: false, error: 'Không thể di chuyển thư mục vào chính nó hoặc thư mục con.' };
+      }
+
+      const validation = validateNodeName(
+        current.nodes,
+        target.name,
+        normalizedParent,
+        nodeId
+      );
+      if (!validation.valid) {
+        return { ok: false, error: validation.error };
+      }
+
+      hasGuestEditedVfsRef.current = true;
+      templateReplaceUndoRef.current = null;
+
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        nodes: {
+          ...current.nodes,
+          [nodeId]: {
+            ...target,
+            parentId: normalizedParent,
+            updatedAt: Date.now(),
+          },
+        },
+        expandedFolderIds: {
+          ...current.expandedFolderIds,
+          ...(normalizedParent ? { [normalizedParent]: true } : {}),
+        },
+      };
+
+      setVfsWorkspace(nextState);
+      scheduleVfsPreviewAndChecks(nextState, true);
+      showToast(`Đã di chuyển "${target.name}"`, 'success');
+      return { ok: true };
+    },
+    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const handleVfsDeleteNodes = useCallback(
+    (nodeIds: string[]) => {
+      if (isCollabMode) {
+        if (isEditorReadOnly) {
+          showToast('Bạn đang ở chế độ chỉ xem, không thể xóa tệp hoặc thư mục.', 'warning');
+          return;
+        }
+        const provider = collabProviderRef.current;
+        if (!provider) {
+          showToast('Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.', 'warning');
+          return;
+        }
+        const res = provider.deleteVfsNodes(nodeIds);
+        if (res.deletedIds.length === 0) return;
+
+        templateReplaceUndoRef.current = null;
+        const latestNodes = provider.getVfsNodesSnapshot().nodes;
+        const current = collabVfsWorkspaceRef.current;
+        const removedSet = new Set(res.deletedIds);
+        const nextState = reconcileCollabVfsState(current, latestNodes, false);
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+        setIsCollabCodeEmpty(isVfsWorkspaceEmpty(nextState));
+        setPreviewNavHistory((prev) =>
+          prev.filter((id) => !removedSet.has(id) && Boolean(latestNodes[id]))
+        );
+        if (nextState.activeFileId && latestNodes[nextState.activeFileId]) {
+          setActiveTab(
+            getEditorTabForLanguage(
+              getFileLanguageFromName(latestNodes[nextState.activeFileId].name)
+            )
+          );
+        }
+        scheduleVfsPreviewAndChecks(nextState, true);
+        if (res.deletedNames.length === 1) {
+          showToast(`Đã xóa "${res.deletedNames[0]}"`, 'info');
+        } else {
+          showToast(`Đã xóa ${res.deletedNames.length} mục đã chọn`, 'info');
+        }
+        return;
+      }
+
+      const current = vfsWorkspaceRef.current;
+      const existingTargets = nodeIds
+        .map((id) => current.nodes[id])
+        .filter((n): n is NonNullable<typeof n> => Boolean(n));
+      if (existingTargets.length === 0) return;
+
+      const removedIds = new Set<string>();
+      for (const target of existingTargets) {
+        removedIds.add(target.id);
+        if (target.type === 'folder') {
+          for (const descId of getFolderDescendantIds(current.nodes, target.id)) {
+            removedIds.add(descId);
+          }
+        }
+      }
+
+      hasGuestEditedVfsRef.current = true;
+      templateReplaceUndoRef.current = null;
+
+      const nextNodes: VfsWorkspaceState['nodes'] = {};
+      for (const [id, node] of Object.entries(current.nodes)) {
+        if (!removedIds.has(id)) {
+          nextNodes[id] = node;
+        }
+      }
+
+      const nextOpen = current.openFileIds.filter((id) => !removedIds.has(id) && Boolean(nextNodes[id]));
+      let nextActiveFile = current.activeFileId;
+      if (!nextActiveFile || removedIds.has(nextActiveFile) || !nextNodes[nextActiveFile]) {
+        nextActiveFile =
+          nextOpen[0] ||
+          pickPrimaryHtmlFile(nextNodes)?.id ||
+          listAllFiles(nextNodes)[0]?.node.id ||
+          null;
+        if (nextActiveFile && !nextOpen.includes(nextActiveFile)) {
+          nextOpen.unshift(nextActiveFile);
+        }
+      }
+
+      const nextExpanded: Record<string, boolean> = {};
+      for (const [fid, exp] of Object.entries(current.expandedFolderIds)) {
+        if (!removedIds.has(fid) && nextNodes[fid]) {
+          nextExpanded[fid] = exp;
+        }
+      }
+
+      const nextPreviewHtmlId =
+        current.activePreviewHtmlId &&
+        !removedIds.has(current.activePreviewHtmlId) &&
+        nextNodes[current.activePreviewHtmlId]
+          ? current.activePreviewHtmlId
+          : pickPrimaryHtmlFile(nextNodes)?.id || null;
+
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        nodes: nextNodes,
+        openFileIds: nextOpen,
+        activeFileId: nextActiveFile,
+        expandedFolderIds: nextExpanded,
+        activePreviewHtmlId: nextPreviewHtmlId,
+      };
+
+      setPreviewNavHistory((prev) => prev.filter((id) => !removedIds.has(id) && Boolean(nextNodes[id])));
+      setVfsWorkspace(nextState);
+      scheduleVfsPreviewAndChecks(nextState, true);
+      if (existingTargets.length === 1) {
+        showToast(`Đã xóa "${existingTargets[0].name}"`, 'info');
+      } else {
+        showToast(`Đã xóa ${existingTargets.length} mục đã chọn`, 'info');
+      }
+    },
+    [isCollabMode, isEditorReadOnly, reconcileCollabVfsState, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const handleVfsDeleteNode = useCallback(
+    (nodeId: string) => {
+      handleVfsDeleteNodes([nodeId]);
+    },
+    [handleVfsDeleteNodes]
+  );
+
+  const handleConfirmResetSampleProject = useCallback(() => {
+    const starter = createStarterVfsWorkspace();
+    starter.isExplorerOpen = true;
+    templateReplaceUndoRef.current = null;
+    setIsResetSampleModalOpen(false);
+    setPreviewNavHistory([]);
+    setConsoleMessages([]);
+
+    if (isCollabMode) {
+      if (isEditorReadOnly) {
+        showToast('Bạn đang ở chế độ chỉ xem, không thể khôi phục dự án mẫu.', 'warning');
+        return;
+      }
+      const provider = collabProviderRef.current;
+      if (!provider) {
+        showToast('Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.', 'warning');
+        return;
+      }
+      provider.replaceVfsWorkspaceNodes(starter.nodes);
+      collabVfsWorkspaceRef.current = starter;
+      setCollabVfsWorkspace(starter);
+      setIsCollabCodeEmpty(isVfsWorkspaceEmpty(starter));
+      setActiveTab('html');
+      applyVfsPreviewNow(starter, true);
+      setRefreshTrigger((prev) => prev + 1);
+      showToast('Đã khôi phục dự án mẫu (index.html, about.html, css/style.css, js/main.js)', 'success');
+      return;
+    }
+
+    hasGuestEditedVfsRef.current = false;
+    setVfsWorkspace(starter);
+    applyVfsPreviewNow(starter, true);
+    setRefreshTrigger((prev) => prev + 1);
+    showToast('Đã khôi phục dự án mẫu (index.html, about.html, css/style.css, js/main.js)', 'success');
+  }, [isCollabMode, isEditorReadOnly, applyVfsPreviewNow, showToast]);
+
+  const handleRequestResetSampleProject = useCallback(() => {
+    if (!isVfsMode) {
+      showToast('Chỉ hỗ trợ khôi phục dự án mẫu ở chế độ trình soạn thảo tệp', 'info');
+      return;
+    }
+    if (isEditorReadOnly) {
+      showToast('Bạn đang ở chế độ chỉ xem, không thể khôi phục dự án mẫu.', 'warning');
+      return;
+    }
+    if (isVfsWorkspaceEmpty(activeVfsWorkspaceRef.current)) {
+      handleConfirmResetSampleProject();
+      return;
+    }
+    setIsResetSampleModalOpen(true);
+  }, [isVfsMode, isEditorReadOnly, activeVfsWorkspaceRef, handleConfirmResetSampleProject, showToast]);
+
+  const handleExportZip = useCallback(async () => {
+    if (isExportingZip) return;
+    setIsExportingZip(true);
+    try {
+      let count = 0;
+      if (isVfsMode) {
+        count = await exportVfsProjectToZip(activeVfsWorkspaceRef.current.nodes, projectTitle);
+      } else {
+        const live = getLiveCodes();
+        count = await exportTabProjectToZip(live.html, live.css, live.js, projectTitle);
+      }
+      showToast(`Đã xuất ${count} tệp vào gói .zip`, 'success');
+    } catch (err) {
+      console.error('Lỗi xuất ZIP:', err);
+      showToast('Không thể tạo tệp .zip. Vui lòng thử lại.', 'danger');
+    } finally {
+      setIsExportingZip(false);
+    }
+  }, [isExportingZip, isVfsMode, activeVfsWorkspaceRef, projectTitle, getLiveCodes, showToast]);
+
+  const handleSelectPreviewHtmlPage = useCallback(
+    (fileId: string) => {
+      if (!isVfsMode) return;
+      const current = activeVfsWorkspaceRef.current;
+      const target = current.nodes[fileId];
+      if (!target || target.type !== 'file' || !isHtmlFileName(target.name)) return;
+      if (current.activePreviewHtmlId && current.activePreviewHtmlId !== fileId) {
+        setPreviewNavHistory((prev) => [...prev.slice(-29), current.activePreviewHtmlId!]);
+      }
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        activePreviewHtmlId: fileId,
+      };
+      if (isCollabMode) {
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+      } else {
+        setVfsWorkspace(nextState);
+      }
+      applyVfsPreviewNow(nextState, true);
+    },
+    [isVfsMode, isCollabMode, activeVfsWorkspaceRef, applyVfsPreviewNow]
+  );
+
+  const handleNavigatePreviewBack = useCallback(() => {
+    if (!isVfsMode) return;
+    setPreviewNavHistory((prev) => {
+      const nextHist = [...prev];
+      const current = activeVfsWorkspaceRef.current;
+      while (nextHist.length > 0) {
+        const targetId = nextHist.pop()!;
+        const node = current.nodes[targetId];
+        if (node && node.type === 'file' && isHtmlFileName(node.name)) {
+          const nextState: VfsWorkspaceState = {
+            ...current,
+            activePreviewHtmlId: targetId,
+          };
+          if (isCollabMode) {
+            collabVfsWorkspaceRef.current = nextState;
+            setCollabVfsWorkspace(nextState);
+          } else {
+            setVfsWorkspace(nextState);
+          }
+          applyVfsPreviewNow(nextState, true);
+          return nextHist;
+        }
+      }
+      return nextHist;
+    });
+  }, [isVfsMode, isCollabMode, activeVfsWorkspaceRef, applyVfsPreviewNow]);
+
+  const handleNavigateRelativeLink = useCallback(
+    (href: string, fromPath: string) => {
+      if (!isVfsMode) return;
+      const current = activeVfsWorkspaceRef.current;
+      const basePath = fromPath || compiledPreview.activeHtmlPath || 'index.html';
+      const targetPath = resolveRelativeVfsPath(basePath, href);
+      const targetNode = targetPath ? findNodeByPath(current.nodes, targetPath, 'file') : null;
+
+      if (!targetNode || !isHtmlFileName(targetNode.name)) {
+        const msg = `Không tìm thấy trang HTML "${targetPath || href}" trong dự án.`;
+        showToast(msg, 'warning');
+        handleRuntimeMessage({
+          id: `vfs_nav_${Date.now()}`,
+          type: 'warn',
+          message: msg,
+          filePath: basePath,
+          tab: 'html',
+          time: new Date().toLocaleTimeString('vi-VN'),
+        });
+        return;
+      }
+
+      if (current.activePreviewHtmlId && current.activePreviewHtmlId !== targetNode.id) {
+        setPreviewNavHistory((prev) => [...prev.slice(-29), current.activePreviewHtmlId!]);
+      }
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        activePreviewHtmlId: targetNode.id,
+      };
+      if (isCollabMode) {
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+      } else {
+        setVfsWorkspace(nextState);
+      }
+      applyVfsPreviewNow(nextState, true);
+    },
+    [
+      isVfsMode,
+      isCollabMode,
+      activeVfsWorkspaceRef,
+      compiledPreview.activeHtmlPath,
+      showToast,
+      handleRuntimeMessage,
+      applyVfsPreviewNow,
+    ]
+  );
+
+  // Nhảy tới đúng tab/tệp, dòng và cột khi bấm vào lỗi hoặc vấn đề
   const handleJumpToLocation = useCallback(
-    (loc: { tab: EditorTab; line: number; col?: number }) => {
+    (loc: { tab: EditorTab; filePath?: string | null; line: number; col?: number }) => {
+      if (isVfsMode) {
+        const current = activeVfsWorkspaceRef.current;
+        let targetNode = loc.filePath ? findNodeByPath(current.nodes, loc.filePath, 'file') : null;
+        if (!targetNode) {
+          const allFiles = listAllFiles(current.nodes);
+          targetNode =
+            allFiles.find(
+              ({ node }) => getEditorTabForLanguage(getFileLanguageFromName(node.name)) === loc.tab
+            )?.node || null;
+        }
+        if (targetNode) {
+          const resolvedPath = getNodePath(current.nodes, targetNode.id);
+          const resolvedTab = getEditorTabForLanguage(getFileLanguageFromName(targetNode.name));
+          const applyJumpState = (prev: VfsWorkspaceState): VfsWorkspaceState => ({
+            ...prev,
+            activeFileId: targetNode!.id,
+            openFileIds: prev.openFileIds.includes(targetNode!.id)
+              ? prev.openFileIds
+              : [...prev.openFileIds, targetNode!.id],
+          });
+          if (isCollabMode) {
+            setCollabVfsWorkspace(applyJumpState);
+            setActiveTab(resolvedTab);
+          } else {
+            setVfsWorkspace(applyJumpState);
+          }
+          setMobileTab('code');
+          setCursorJumpTarget({
+            tab: resolvedTab,
+            filePath: resolvedPath,
+            line: loc.line,
+            col: loc.col ?? 1,
+            nonce: Date.now() + Math.random(),
+          });
+          return;
+        }
+      }
+
       if ((loc.tab === 'css' || loc.tab === 'js') && !activeLanguages.includes(loc.tab)) {
         const nextLangs = normalizeLanguages([...activeLanguages, loc.tab]);
         const nextRunHidden = { ...runHiddenTabs, [loc.tab]: true };
@@ -2854,11 +4256,53 @@ export default function App() {
         nonce: Date.now() + Math.random(),
       });
     },
-    [activeLanguages, runHiddenTabs, currentTabViewKey]
+    [isVfsMode, isCollabMode, activeVfsWorkspaceRef, activeLanguages, runHiddenTabs, currentTabViewKey]
   );
 
   // Run manually (Auto-clears console & stale runtime errors on each run)
   const handleRun = useCallback(() => {
+    if (isVfsMode) {
+      const current = activeVfsWorkspaceRef.current;
+      const isEmpty = isVfsWorkspaceEmpty(current);
+      applyVfsPreviewNow(current, true);
+      setRefreshTrigger((prev) => prev + 1);
+      if (expandedPaneRef.current === 'code') {
+        showToast('Đã chạy. Thu nhỏ khung code để xem kết quả.', 'info');
+      }
+      if (isEmpty) {
+        setConsoleMessages([]);
+        return;
+      }
+      const nextToken = `run_${Date.now()}`;
+      const compiledCheck = compileVirtualProjectPreview(
+        current.nodes,
+        current.activePreviewHtmlId,
+        nextToken,
+        { fallbackInjectLegacyStyleAndScript: isCollabMode }
+      );
+      const msgs: ConsoleMessage[] = [
+        {
+          id: Math.random().toString(36).substring(2, 9),
+          type: 'info',
+          message: 'Đã làm mới mã nguồn và xóa sạch nhật ký cũ.',
+          time: new Date().toLocaleTimeString('vi-VN'),
+        },
+      ];
+      for (const missing of compiledCheck.missingReferences) {
+        msgs.push({
+          id: `missing_${missing.sourceFilePath}_${missing.line}_${missing.rawRef}`,
+          type: 'warn',
+          message: `Không tìm thấy tệp liên kết "${missing.rawRef}" trong dự án.`,
+          filePath: missing.sourceFilePath,
+          tab: missing.sourceFilePath.endsWith('.css') ? 'css' : 'html',
+          line: missing.line,
+          time: new Date().toLocaleTimeString('vi-VN'),
+        });
+      }
+      setConsoleMessages(msgs);
+      return;
+    }
+
     const eff = getEffectivePreviewCodes(getLiveCodes(), activeLanguages, runHiddenTabs);
     const isEffectiveEmpty = !eff.html && !eff.css && !eff.js;
 
@@ -2879,7 +4323,17 @@ export default function App() {
         time: new Date().toLocaleTimeString('vi-VN'),
       },
     ]);
-  }, [getLiveCodes, activeLanguages, runHiddenTabs, updatePreviewSnapshot, showToast]);
+  }, [
+    isVfsMode,
+    isCollabMode,
+    activeVfsWorkspaceRef,
+    applyVfsPreviewNow,
+    getLiveCodes,
+    activeLanguages,
+    runHiddenTabs,
+    updatePreviewSnapshot,
+    showToast,
+  ]);
 
   // Clear code
   const handleConfirmClear = useCallback(() => {
@@ -2888,7 +4342,17 @@ export default function App() {
       return;
     }
     if (activeCollabProject && collabProviderInstance) {
-      collabProviderInstance.setTabCode(activeTab, '');
+      const targetId = collabVfsWorkspaceRef.current.activeFileId;
+      if (targetId) {
+        collabProviderInstance.setFileCode(targetId, '');
+      } else {
+        collabProviderInstance.setTabCode(activeTab, '');
+      }
+    } else if (isVfsMode) {
+      const targetId = vfsWorkspaceRef.current.activeFileId;
+      if (targetId) {
+        handleVfsCodeChange(targetId, '');
+      }
     } else {
       if (activeTab === 'html') setHtmlCode('');
       else if (activeTab === 'css') setCssCode('');
@@ -2897,7 +4361,7 @@ export default function App() {
 
     setConsoleMessages([]);
     setIsClearModalOpen(false);
-  }, [activeTab, isEditorReadOnly, activeCollabProject, collabProviderInstance]);
+  }, [activeTab, isEditorReadOnly, activeCollabProject, collabProviderInstance, isVfsMode, handleVfsCodeChange]);
 
   // Copy combined code
   const handleCopy = useCallback(async () => {
@@ -2974,20 +4438,33 @@ export default function App() {
     }
 
     if (snap.isCollab && activeCollabProject && collabProviderInstance) {
-      const undone = collabProviderInstance.undoTabs(['html', 'css', 'js']);
-      if (!undone) {
-        collabProviderInstance.setAllCode({
-          htmlCode: snap.htmlCode,
-          cssCode: snap.cssCode,
-          jsCode: snap.jsCode,
-        });
+      if (snap.vfsSnapshot) {
+        collabProviderInstance.replaceVfsWorkspaceNodes(snap.vfsSnapshot.nodes);
+        collabVfsWorkspaceRef.current = snap.vfsSnapshot;
+        setCollabVfsWorkspace(snap.vfsSnapshot);
+        setIsCollabCodeEmpty(isVfsWorkspaceEmpty(snap.vfsSnapshot));
+        setPreviewNavHistory([]);
+        applyVfsPreviewNow(snap.vfsSnapshot, true);
+      } else {
+        const undone = collabProviderInstance.undoTabs(['html', 'css', 'js']);
+        if (!undone) {
+          collabProviderInstance.setAllCode({
+            htmlCode: snap.htmlCode,
+            cssCode: snap.cssCode,
+            jsCode: snap.jsCode,
+          });
+        }
+        const eff = getEffectivePreviewCodes(
+          { html: snap.htmlCode, css: snap.cssCode, js: snap.jsCode },
+          snap.activeLanguages,
+          snap.runHiddenTabs
+        );
+        updatePreviewSnapshot(eff.html, eff.css, eff.js, true);
       }
-      const eff = getEffectivePreviewCodes(
-        { html: snap.htmlCode, css: snap.cssCode, js: snap.jsCode },
-        snap.activeLanguages,
-        snap.runHiddenTabs
-      );
-      updatePreviewSnapshot(eff.html, eff.css, eff.js, true);
+    } else if (snap.vfsSnapshot && isVfsMode) {
+      setVfsWorkspace(snap.vfsSnapshot);
+      setPreviewNavHistory([]);
+      applyVfsPreviewNow(snap.vfsSnapshot, true);
     } else {
       setHtmlCode(snap.htmlCode);
       setCssCode(snap.cssCode);
@@ -3007,8 +4484,10 @@ export default function App() {
     isEditorReadOnly,
     activeCollabProject,
     collabProviderInstance,
+    isVfsMode,
     currentTabViewKey,
     isCollabOwner,
+    applyVfsPreviewNow,
     updatePreviewSnapshot,
     showToast,
   ]);
@@ -3021,6 +4500,7 @@ export default function App() {
           htmlCode: live.html,
           cssCode: live.css,
           jsCode: live.js,
+          vfsSnapshot: isVfsMode ? { ...activeVfsWorkspaceRef.current } : null,
           activeLanguages: [...activeLanguages],
           runHiddenTabs: { ...runHiddenTabs },
           activeTab,
@@ -3058,25 +4538,37 @@ export default function App() {
       }
 
       if (activeCollabProject && collabProviderInstance) {
-        collabProviderInstance.setAllCode({
-          htmlCode: nextHtml,
-          cssCode: nextCss,
-          jsCode: nextJs,
+        const nextVfs = createVfsFromTabCodes(nextHtml, nextCss, nextJs, {
+          isExplorerOpen: collabVfsWorkspaceRef.current.isExplorerOpen,
         });
+        collabProviderInstance.replaceVfsWorkspaceNodes(nextVfs.nodes);
+        collabVfsWorkspaceRef.current = nextVfs;
+        setCollabVfsWorkspace(nextVfs);
+        setIsCollabCodeEmpty(isVfsWorkspaceEmpty(nextVfs));
+        setPreviewNavHistory([]);
+        applyVfsPreviewNow(nextVfs, true);
+      } else if (isVfsMode) {
+        const nextVfs = createVfsFromTabCodes(nextHtml, nextCss, nextJs, {
+          isExplorerOpen: vfsWorkspaceRef.current.isExplorerOpen,
+        });
+        hasGuestEditedVfsRef.current = true;
+        setVfsWorkspace(nextVfs);
+        setPreviewNavHistory([]);
+        applyVfsPreviewNow(nextVfs, true);
       } else {
         setHtmlCode(nextHtml);
         setCssCode(nextCss);
         setJsCode(nextJs);
+        const eff = getEffectivePreviewCodes(
+          { html: nextHtml, css: nextCss, js: nextJs },
+          nextLanguages,
+          nextRunHidden
+        );
+        updatePreviewSnapshot(eff.html, eff.css, eff.js, true);
       }
 
       setActiveTemplateId(template.id);
       setConsoleMessages([]);
-      const eff = getEffectivePreviewCodes(
-        { html: nextHtml, css: nextCss, js: nextJs },
-        nextLanguages,
-        nextRunHidden
-      );
-      updatePreviewSnapshot(eff.html, eff.css, eff.js, true);
       setRefreshTrigger((prev) => prev + 1);
       if (!activeCollabProject || isCollabOwner) {
         setProjectTitle(template.name);
@@ -3098,6 +4590,8 @@ export default function App() {
     },
     [
       getLiveCodes,
+      isVfsMode,
+      activeVfsWorkspaceRef,
       activeLanguages,
       runHiddenTabs,
       activeTab,
@@ -3108,6 +4602,7 @@ export default function App() {
       currentTabViewKey,
       collabProviderInstance,
       isCollabOwner,
+      applyVfsPreviewNow,
       updatePreviewSnapshot,
       markTemplateUsed,
       showToast,
@@ -3238,12 +4733,23 @@ export default function App() {
     [layout]
   );
 
-  // Format code helper for active tab
+  // Format code helper for active tab or active VFS file
   const handleFormatCode = useCallback(() => {
     if (isEditorReadOnly) return;
     try {
       const live = getLiveCodes();
-      const current = activeTab === 'html' ? live.html : activeTab === 'css' ? live.css : live.js;
+      const currentVfs = activeVfsWorkspaceRef.current;
+      const activeVfsId = isVfsMode ? currentVfs.activeFileId : null;
+      const activeVfsNode = activeVfsId ? currentVfs.nodes[activeVfsId] : null;
+      const current =
+        isVfsMode && activeVfsNode && activeVfsNode.type === 'file'
+          ? activeVfsNode.content || ''
+          : activeTab === 'html'
+          ? live.html
+          : activeTab === 'css'
+          ? live.css
+          : live.js;
+
       const lines = current.split('\n');
       let indentLevel = 0;
       const formattedLines = lines.map((line) => {
@@ -3274,14 +4780,29 @@ export default function App() {
 
       const formatted = formattedLines.join('\n');
       if (activeCollabProject && collabProviderInstance) {
-        collabProviderInstance.setTabCode(activeTab, formatted);
+        if (activeVfsId) {
+          collabProviderInstance.setFileCode(activeVfsId, formatted);
+        } else {
+          collabProviderInstance.setTabCode(activeTab, formatted);
+        }
+      } else if (isVfsMode && activeVfsId) {
+        handleVfsCodeChange(activeVfsId, formatted);
       } else {
         if (activeTab === 'html') setHtmlCode(formatted);
         else if (activeTab === 'css') setCssCode(formatted);
         else if (activeTab === 'js') setJsCode(formatted);
       }
     } catch {}
-  }, [activeTab, getLiveCodes, isEditorReadOnly, activeCollabProject, collabProviderInstance]);
+  }, [
+    activeTab,
+    getLiveCodes,
+    isEditorReadOnly,
+    activeCollabProject,
+    collabProviderInstance,
+    isVfsMode,
+    activeVfsWorkspaceRef,
+    handleVfsCodeChange,
+  ]);
 
   // Keyboard shortcuts (Ctrl+Enter / Cmd+Enter to Run, Ctrl+S to Save, Alt+Shift+F fallback to Format)
   const shortcutHandlersRef = useRef({
@@ -3587,16 +5108,22 @@ export default function App() {
         code.includes('alert('));
 
     if (isPureJs) {
+      const lessonHtml =
+        '<div style="font-family: sans-serif; padding: 20px; text-align: center;">\n  <h2>Thực hành JavaScript</h2>\n  <p>Mở tệp <strong>js/main.js</strong> bên trái để xem mã, và xem kết quả in ra ở <strong>Bảng điều khiển (Console)</strong> bên dưới!</p>\n</div>';
+      const lessonVfs = createVfsFromTabCodes(lessonHtml, '', code);
+      const jsFile = Object.values(lessonVfs.nodes).find((n) => n.type === 'file' && n.name.endsWith('.js'));
+      if (jsFile) {
+        lessonVfs.activeFileId = jsFile.id;
+      }
+      hasGuestEditedVfsRef.current = true;
+      setVfsWorkspace(lessonVfs);
+      setPreviewNavHistory([]);
       setJsCode(code);
-      setHtmlCode('<div style="font-family: sans-serif; padding: 20px; text-align: center;">\n  <h2>Thực hành JavaScript</h2>\n  <p>Mở tab <strong>JS</strong> bên trái để xem mã, và xem kết quả in ra ở <strong>Bảng điều khiển (Console)</strong> bên dưới!</p>\n</div>');
+      setHtmlCode(lessonHtml);
       setCssCode('');
       setActiveTab('js');
       setProjectTitle('Thực hành bài học JavaScript');
-      updatePreviewSnapshot(
-        '<div style="font-family: sans-serif; padding: 20px; text-align: center;">\n  <h2>Thực hành JavaScript</h2>\n  <p>Mở tab <strong>JS</strong> bên trái để xem mã, và xem kết quả in ra ở <strong>Bảng điều khiển (Console)</strong> bên dưới!</p>\n</div>',
-        '',
-        code
-      );
+      applyVfsPreviewNow(lessonVfs, true);
     } else {
       let extractedHtml = code;
       let extractedCss = '';
@@ -3614,18 +5141,26 @@ export default function App() {
         extractedHtml = extractedHtml.replace(scriptMatch[0], '').trim();
       }
 
+      const lessonVfs = createVfsFromTabCodes(extractedHtml, extractedCss, extractedJs);
+      if (extractedJs) {
+        const jsFile = Object.values(lessonVfs.nodes).find((n) => n.type === 'file' && n.name.endsWith('.js'));
+        if (jsFile) lessonVfs.activeFileId = jsFile.id;
+      }
+      hasGuestEditedVfsRef.current = true;
+      setVfsWorkspace(lessonVfs);
+      setPreviewNavHistory([]);
       setHtmlCode(extractedHtml);
       setCssCode(extractedCss);
       setJsCode(extractedJs);
       setActiveTab(extractedJs ? 'js' : 'html');
       setProjectTitle('Thực hành bài học lập trình');
-      updatePreviewSnapshot(extractedHtml, extractedCss, extractedJs);
+      applyVfsPreviewNow(lessonVfs, true);
     }
 
     setRefreshTrigger((prev) => prev + 1);
     setHasUnsavedChanges(true);
     setIsLearningOpen(false);
-  }, [updatePreviewSnapshot]);
+  }, [applyVfsPreviewNow, currentUser?.uid]);
 
   // Share URL calculation
   const currentShareUrl = useMemo(() => {
@@ -3699,6 +5234,8 @@ export default function App() {
         onOpenDownload={() => {
           if (!isCodeEmpty) setIsDownloadModalOpen(true);
         }}
+        onExportZip={handleExportZip}
+        onResetSampleProject={isVfsMode ? handleRequestResetSampleProject : undefined}
         onFormatCode={handleFormatCode}
         layout={layout}
         onToggleLayout={handleToggleLayout}
@@ -3726,6 +5263,8 @@ export default function App() {
         onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
         onGoHome={handleGoHome}
         closeMenusNonce={closeMenusNonce}
+        isActivityBarVisible={isActivityBarVisible}
+        onToggleActivityBar={handleToggleActivityBar}
           currentProjectTitle={projectTitle}
           currentProjectDescription={activeCollabProject?.description || activeProject?.description}
           onUpdateProjectTitle={(t) => {
@@ -3873,29 +5412,34 @@ export default function App() {
           </button>
         </div>
         <span className="text-[11px] text-muted font-mono truncate">
-          {mobileTab === 'code' ? `Tab: ${activeTab.toUpperCase()}` : 'Xem trước trực tiếp'}
+          {mobileTab === 'code'
+            ? isVfsMode
+              ? activeVfsFileNode
+                ? getNodePath(activeVfsWorkspace.nodes, activeVfsFileNode.id)
+                : 'Chưa chọn tệp'
+              : `Tab: ${activeTab.toUpperCase()}`
+            : 'Xem trước trực tiếp'}
         </span>
       </div>
 
       {/* Main Body with Activity Bar + Workspaces */}
       <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative min-h-0">
         {/* Activity Bar on Left (Desktop/Tablet >=768px) or Bottom Bar (<768px) */}
-        {isActivityBarVisible && (
-          <ActivityBar
-            activeView={isLearningOpen ? 'learn' : 'editor'}
-            onViewChange={(v) => setIsLearningOpen(v === 'learn')}
-            onOpenProjects={() => setIsProjectsPanelOpen(true)}
-            onOpenTemplates={() => setIsTemplatesDrawerOpen(true)}
-            onOpenPersonalize={() => setIsPersonalizeOpen(true)}
-            onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
-            onToggleActivityBar={handleToggleActivityBar}
-            isProjectsOpen={isProjectsPanelOpen}
-            isTemplatesOpen={isTemplatesDrawerOpen}
-            isPersonalizeOpen={isPersonalizeOpen}
-            hideMobileNav={viewport.isKeyboardOpen}
-            pendingJoinRequestsCount={totalOwnerPendingRequestsCount}
-          />
-        )}
+        <ActivityBar
+          activeView={isLearningOpen ? 'learn' : 'editor'}
+          onViewChange={(v) => setIsLearningOpen(v === 'learn')}
+          onOpenProjects={() => setIsProjectsPanelOpen(true)}
+          onOpenTemplates={() => setIsTemplatesDrawerOpen(true)}
+          onOpenPersonalize={() => setIsPersonalizeOpen(true)}
+          onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+          onToggleActivityBar={handleToggleActivityBar}
+          isCollapsed={!isActivityBarVisible}
+          isProjectsOpen={isProjectsPanelOpen}
+          isTemplatesOpen={isTemplatesDrawerOpen}
+          isPersonalizeOpen={isPersonalizeOpen}
+          hideMobileNav={viewport.isKeyboardOpen}
+          pendingJoinRequestsCount={totalOwnerPendingRequestsCount}
+        />
 
         {/* Split Container */}
         <div
@@ -3961,6 +5505,16 @@ export default function App() {
               collabYDoc={collabProviderInstance?.ydoc ?? null}
               collabSyncReady={collabDocReady}
               collabUndoManagers={collabProviderInstance?.undoManagers ?? null}
+              getCollabFileYText={
+                collabProviderInstance
+                  ? (fileId) => collabProviderInstance.getFileYText(fileId)
+                  : undefined
+              }
+              getCollabFileUndoManager={
+                collabProviderInstance
+                  ? (fileId) => collabProviderInstance.getFileUndoManager(fileId)
+                  : undefined
+              }
               currentUserId={currentUser?.uid || ''}
               followingUid={followingUid}
               onStopFollowing={() => setFollowingUid(null)}
@@ -3979,6 +5533,23 @@ export default function App() {
               onToggleResolveLineComment={handleToggleResolveLineComment}
               onDeleteLineComment={handleDeleteLineComment}
               onInterceptUndo={handleUndoTemplateReplace}
+              isVfsMode={isVfsMode}
+              vfsState={activeVfsWorkspace}
+              isExplorerOpen={activeVfsWorkspace.isExplorerOpen}
+              onToggleExplorer={handleVfsToggleExplorer}
+              onVfsSelectFile={handleVfsSelectFile}
+              onVfsCloseOpenFile={handleVfsCloseOpenFile}
+              onVfsCodeChange={handleVfsCodeChange}
+              onVfsToggleFolder={handleVfsToggleFolder}
+              onVfsCreateNode={handleVfsCreateNode}
+              onVfsRenameNode={handleVfsRenameNode}
+              onVfsMoveNode={handleVfsMoveNode}
+              onVfsDeleteNode={handleVfsDeleteNode}
+              onVfsDeleteNodes={handleVfsDeleteNodes}
+              onVfsImportFiles={handleVfsImportFiles}
+              onVfsResetSample={handleRequestResetSampleProject}
+              onVfsExportZip={handleExportZip}
+              isExportingZip={isExportingZip}
             />
           </div>
 
@@ -4026,6 +5597,12 @@ export default function App() {
               onRuntimeMessage={handleRuntimeMessage}
               onClearConsole={() => setConsoleMessages([])}
               onJumpToLocation={handleJumpToLocation}
+              htmlPages={vfsHtmlPages}
+              activeHtmlPageId={compiledPreview.activeHtmlId ?? activeVfsWorkspace.activePreviewHtmlId}
+              canNavigateBack={previewNavHistory.length > 0}
+              onNavigateBack={handleNavigatePreviewBack}
+              onSelectHtmlPage={handleSelectPreviewHtmlPage}
+              onNavigateRelativeLink={handleNavigateRelativeLink}
               isCollabMode={Boolean(activeCollabProject && !isSharedView)}
               syncPreviewEnabled={syncPreviewEnabled}
               onToggleSyncPreview={() => setSyncPreviewEnabled((prev) => !prev)}
@@ -4063,13 +5640,36 @@ export default function App() {
       {/* Confirmation Modal for Clearing Code */}
       <ConfirmModal
         isOpen={isClearModalOpen}
-        title={`Xóa trắng mã nguồn tab ${activeTab.toUpperCase()}?`}
-        message={`Hành động này sẽ xóa toàn bộ nội dung trong tab ${activeTab.toUpperCase()}. Bạn có thể dùng Ctrl+Z để hoàn tác.`}
-        confirmText="Xóa tab này"
+        title={
+          isVfsMode && activeVfsFileNode
+            ? `Xóa trắng nội dung "${activeVfsFileNode.name}"?`
+            : `Xóa trắng mã nguồn tab ${activeTab.toUpperCase()}?`
+        }
+        message={
+          isVfsMode && activeVfsFileNode
+            ? `Hành động này sẽ xóa toàn bộ nội dung trong tệp ${getNodePath(
+                activeVfsWorkspace.nodes,
+                activeVfsFileNode.id
+              )}. Bạn có thể dùng Ctrl+Z để hoàn tác.`
+            : `Hành động này sẽ xóa toàn bộ nội dung trong tab ${activeTab.toUpperCase()}. Bạn có thể dùng Ctrl+Z để hoàn tác.`
+        }
+        confirmText={isVfsMode ? 'Xóa nội dung tệp' : 'Xóa tab này'}
         cancelText="Hủy bỏ"
         isDangerous={true}
         onConfirm={handleConfirmClear}
         onCancel={() => setIsClearModalOpen(false)}
+      />
+
+      {/* Confirmation Modal for Resetting Sample Multi-file Project */}
+      <ConfirmModal
+        isOpen={isResetSampleModalOpen}
+        title="Khôi phục dự án mẫu?"
+        message="Thao tác này sẽ thay thế cấu trúc thư mục và các tệp hiện tại bằng dự án mẫu nhiều tệp (index.html, about.html, css/style.css, js/main.js)."
+        confirmText="Khôi phục dự án mẫu"
+        cancelText="Hủy bỏ"
+        isDangerous={true}
+        onConfirm={handleConfirmResetSampleProject}
+        onCancel={() => setIsResetSampleModalOpen(false)}
       />
 
       {/* Dialog khi editor đang có code và người dùng chọn áp dụng mẫu */}
@@ -4106,6 +5706,8 @@ export default function App() {
       <CloudDiagnosticModal
         isOpen={isCloudDiagnosticOpen}
         onClose={() => setIsCloudDiagnosticOpen(false)}
+        activeCollabProject={activeCollabProject}
+        ownedCollabProjects={collabProjects.filter((p) => p.ownerId === currentUser?.uid)}
       />
 
       {/* Projects Drawer Panel */}
@@ -4217,6 +5819,10 @@ export default function App() {
         expandedPane={expandedPane}
         onToggleExpandCode={handleToggleExpandCode}
         onToggleExpandPreview={handleToggleExpandPreview}
+        onToggleExplorer={isVfsMode ? handleVfsToggleExplorer : undefined}
+        isExplorerOpen={activeVfsWorkspace.isExplorerOpen}
+        onExportZip={handleExportZip}
+        onResetSampleProject={isVfsMode ? handleRequestResetSampleProject : undefined}
         onToggleActivityBar={handleToggleActivityBar}
         isActivityBarVisible={isActivityBarVisible}
         onOpenPersonalize={() => setIsPersonalizeOpen(true)}
@@ -4266,6 +5872,15 @@ export default function App() {
         project={resolvedInviteModalProject}
         currentUserId={currentUser?.uid || ''}
         currentUserEmail={currentUser ? getAccountIdentity(currentUser).publicEmail : null}
+        currentUserSearchHint={
+          currentUser
+            ? (() => {
+                const ident = getAccountIdentity(currentUser);
+                if (ident.username) return `@${ident.username}`;
+                return getVerifiedPublicEmail(currentUser) || currentUser.displayName || null;
+              })()
+            : null
+        }
         onUpdateInvite={async (options) => {
           if (!resolvedInviteModalProject || !currentUser) return;
           await updateCollabInviteSettings(resolvedInviteModalProject, currentUser, options);
@@ -4491,6 +6106,7 @@ export default function App() {
           const live = getLiveCodes();
           return combineCode(live.html, live.css, live.js);
         }}
+        onExportZip={handleExportZip}
       />
 
       {/* Guest-to-Login Prompt Modal */}

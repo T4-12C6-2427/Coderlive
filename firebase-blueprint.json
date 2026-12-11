@@ -219,6 +219,7 @@
       "properties": {
         "requesterUid": { "type": "string", "maxLength": 128 },
         "projectId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
         "projectTitle": { "type": "string", "minLength": 1, "maxLength": 60 },
         "requesterName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "requesterPhotoURL": { "type": ["string", "null"], "maxLength": 1024 },
@@ -229,12 +230,13 @@
         "requestedRole": { "type": "string", "enum": ["editor", "viewer"] },
         "assignedRole": { "type": ["string", "null"], "enum": ["editor", "viewer", null] },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
+        "expiresAt": { "type": ["string", "number", "null"] },
+        "createdAt": { "type": ["string", "number"] },
+        "updatedAt": { "type": ["string", "number"] },
         "resolvedAt": { "type": ["string", "null"] },
         "resolvedBy": { "type": ["string", "null"], "maxLength": 128 }
       },
-      "required": ["requesterUid", "projectId", "projectTitle", "requesterName", "requesterPublicLabel", "source", "requestedRole", "status", "createdAt", "updatedAt"]
+      "required": ["requesterUid", "projectId", "ownerId", "projectTitle", "requesterName", "requesterPublicLabel", "source", "requestedRole", "status", "createdAt", "updatedAt"]
     },
     "CollabBlockedUser": {
       "title": "CollabBlockedUser",
@@ -252,7 +254,7 @@
     },
     "PublicUserProfile": {
       "title": "PublicUserProfile",
-      "description": "Hồ sơ tìm kiếm công khai (opt-in) dùng khi mời thành viên theo tên hoặc tên đăng nhập; không chứa email ảo",
+      "description": "Hồ sơ tìm kiếm công khai dùng khi mời thành viên theo tên, @username hoặc email đã xác minh; không chứa email ảo",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
@@ -262,12 +264,13 @@
         "usernameLower": { "type": ["string", "null"], "maxLength": 30 },
         "photoURL": { "type": ["string", "null"], "maxLength": 1024 },
         "hasVerifiedEmail": { "type": "boolean" },
+        "searchVisibility": { "type": "string", "enum": ["everyone", "exact", "off"] },
         "allowProfileSearch": { "type": "boolean" },
         "allowEmailSearch": { "type": "boolean" },
         "acceptDirectInvites": { "type": "boolean" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["uid", "displayName", "displayNameLower", "hasVerifiedEmail", "allowProfileSearch", "allowEmailSearch", "acceptDirectInvites", "updatedAt"]
+      "required": ["uid", "displayName", "displayNameLower", "hasVerifiedEmail", "searchVisibility", "allowProfileSearch", "allowEmailSearch", "acceptDirectInvites", "updatedAt"]
     },
     "EmailLookup": {
       "title": "EmailLookup",

@@ -15,6 +15,7 @@ export interface ConsoleMessage {
   type: 'error' | 'warn' | 'log' | 'info';
   message: string;
   tab?: EditorTab | null;
+  filePath?: string | null;
   line?: number | null;
   col?: number | null;
   stack?: string | null;
@@ -28,11 +29,36 @@ export interface StaticIssue {
   severity: 'error' | 'warn';
   category: 'html' | 'css';
   tab: EditorTab;
+  filePath?: string | null;
   line: number;
   col: number;
   message: string;
   codeSnippet?: string;
   ruleId: string;
+}
+
+export type VfsNodeType = 'file' | 'folder';
+
+export type VfsFileLanguage = 'html' | 'css' | 'js' | 'json' | 'svg' | 'md' | 'txt';
+
+export interface VfsNode {
+  id: string;
+  name: string;
+  type: VfsNodeType;
+  parentId: string | null;
+  content?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface VfsWorkspaceState {
+  version: 1;
+  nodes: Record<string, VfsNode>;
+  activeFileId: string | null;
+  openFileIds: string[];
+  expandedFolderIds: Record<string, boolean>;
+  activePreviewHtmlId: string | null;
+  isExplorerOpen: boolean;
 }
 
 export type TemplateCategory =
@@ -151,6 +177,7 @@ export interface CollabJoinCode {
 export interface CollabJoinRequest {
   requesterUid: string;
   projectId: string;
+  ownerId: string;
   projectTitle: string;
   requesterName: string;
   requesterPhotoURL: string | null;
@@ -161,6 +188,7 @@ export interface CollabJoinRequest {
   requestedRole: CollabInviteRole;
   assignedRole: CollabInviteRole | null;
   status: JoinRequestStatus;
+  expiresAt?: number | null;
   createdAt: string;
   updatedAt: string;
   resolvedAt: string | null;
@@ -188,7 +216,10 @@ export type JoinCollabResult =
       alreadyPending?: boolean;
     };
 
+export type SearchVisibility = 'everyone' | 'exact' | 'off';
+
 export interface UserPrivacySettings {
+  searchVisibility: SearchVisibility;
   allowProfileSearch: boolean;
   allowEmailSearch: boolean;
   acceptDirectInvites: boolean;
@@ -202,6 +233,7 @@ export interface PublicUserProfile {
   usernameLower: string | null;
   photoURL: string | null;
   hasVerifiedEmail: boolean;
+  searchVisibility: SearchVisibility;
   allowProfileSearch: boolean;
   allowEmailSearch: boolean;
   acceptDirectInvites: boolean;
@@ -312,6 +344,7 @@ export interface PresenceUser {
 export interface RemoteInsertFlash {
   id: string;
   tab: EditorTab;
+  fileId?: string;
   from: number;
   to: number;
   color: string;

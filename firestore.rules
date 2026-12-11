@@ -23,6 +23,17 @@ service cloud.firestore {
       return code is string && code.size() == 4 && code.matches('^[0-9]{4}$');
     }
 
+    function hasVerifiedAuthEmail() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true
+        || (
+          'firebase' in request.auth.token
+          && 'identities' in request.auth.token.firebase
+          && 'google.com' in request.auth.token.firebase.identities
+        )
+      );
+    }
+
     // =========================================================
     // QUY TẮC DỮ LIỆU CÁ NHÂN (GIỮ NGUYÊN HOÀN TOÀN)
     // =========================================================
@@ -458,13 +469,14 @@ service cloud.firestore {
               'createdAt', 'updatedAt', 'resolvedAt', 'resolvedBy'
             ])
             && data.keys().hasOnly([
-              'requesterUid', 'projectId', 'projectTitle', 'requesterName',
+              'requesterUid', 'projectId', 'ownerId', 'projectTitle', 'requesterName',
               'requesterPhotoURL', 'requesterPublicLabel', 'source', 'codeUsed',
               'inviteTokenUsed', 'requestedRole', 'assignedRole', 'status',
-              'createdAt', 'updatedAt', 'resolvedAt', 'resolvedBy'
+              'expiresAt', 'createdAt', 'updatedAt', 'resolvedAt', 'resolvedBy'
             ])
             && data.requesterUid == requesterUid
             && data.projectId == projectId
+            && (!('ownerId' in data) || isValidId(data.ownerId))
             && data.projectTitle is string
             && data.projectTitle.size() >= 1
             && data.projectTitle.size() <= 60
@@ -480,22 +492,26 @@ service cloud.firestore {
             && data.requestedRole in ['editor', 'viewer']
             && (data.assignedRole == null || data.assignedRole in ['editor', 'viewer'])
             && data.status in ['pending', 'approved', 'rejected', 'cancelled']
-            && data.createdAt is string
-            && data.createdAt.size() <= 64
-            && data.updatedAt is string
-            && data.updatedAt.size() <= 64
-            && (data.resolvedAt == null || (data.resolvedAt is string && data.resolvedAt.size() <= 64))
+            && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp)
+            && (data.createdAt is timestamp || (data.createdAt is string && data.createdAt.size() <= 64))
+            && (data.updatedAt is timestamp || (data.updatedAt is string && data.updatedAt.size() <= 64))
+            && (data.resolvedAt == null || data.resolvedAt is timestamp || (data.resolvedAt is string && data.resolvedAt.size() <= 64))
             && (data.resolvedBy == null || isValidId(data.resolvedBy));
         }
 
         function isValidPendingJoinRequestProof(data) {
           return data.requesterUid == request.auth.uid
             && requesterUid == request.auth.uid
+            && 'ownerId' in data
+            && 'expiresAt' in data
+            && data.createdAt is timestamp
+            && data.updatedAt is timestamp
             && data.status == 'pending'
             && data.assignedRole == null
             && data.resolvedAt == null
             && data.resolvedBy == null
             && exists(/databases/$(database)/documents/collabProjects/$(projectId))
+            && data.ownerId == collabProjectDoc(projectId).ownerId
             && !(request.auth.uid in collabProjectDoc(projectId).members)
             && !isBlockedFromCollabProject(projectId, request.auth.uid)
             && collabProjectDoc(projectId).members.size() < effectiveMemberLimit(collabProjectDoc(projectId))
@@ -515,6 +531,7 @@ service cloud.firestore {
                     && get(/databases/$(database)/documents/joinCodes/$(data.codeUsed)).data.expiresAt > request.time
                   )
                 )
+                && data.expiresAt == get(/databases/$(database)/documents/joinCodes/$(data.codeUsed)).data.expiresAt
                 && collabProjectDoc(projectId).joinCodeEnabled == true
                 && collabProjectDoc(projectId).joinCode == data.codeUsed
                 && (
@@ -572,7 +589,7 @@ service cloud.firestore {
                 'status', 'assignedRole', 'resolvedAt', 'resolvedBy', 'updatedAt'
               ])
               && request.resource.data.resolvedBy == request.auth.uid
-              && request.resource.data.resolvedAt is string
+              && (request.resource.data.resolvedAt is timestamp || (request.resource.data.resolvedAt is string && request.resource.data.resolvedAt.size() <= 64))
               && (
                 (
                   request.resource.data.status == 'approved'
@@ -791,20 +808,33 @@ service cloud.firestore {
         && isCollabProjectOwner(resource.data.projectId);
       allow delete: if isSignedIn()
         && isValidJoinCodeId(code)
-        && (resource.data.ownerId == request.auth.uid || isCollabProjectOwner(resource.data.projectId));
+        && (
+          resource == null
+          || resource.data.ownerId == request.auth.uid
+          || isCollabProjectOwner(resource.data.projectId)
+        );
     }
 
-    // Hồ sơ tìm kiếm công khai (opt-in) dùng khi mời thành viên theo tên / @username (tuyệt đối không lưu email ảo)
+    // Truy vấn collectionGroup('joinRequests') hợp nhất dành cho chủ dự án (hoặc người gửi xem yêu cầu của chính mình)
+    match /{path=**}/joinRequests/{requesterUid} {
+      allow get, list: if isSignedIn()
+        && (
+          resource.data.ownerId == request.auth.uid
+          || resource.data.requesterUid == request.auth.uid
+        );
+    }
+
+    // Hồ sơ tìm kiếm công khai dùng khi mời thành viên theo tên / @username (tuyệt đối không lưu email ảo)
     match /publicProfiles/{targetUid} {
       function isValidPublicProfileFields(data) {
         return data.keys().hasAll([
             'uid', 'displayName', 'displayNameLower', 'username', 'usernameLower',
-            'photoURL', 'hasVerifiedEmail', 'allowProfileSearch', 'allowEmailSearch',
+            'photoURL', 'hasVerifiedEmail', 'searchVisibility', 'allowProfileSearch', 'allowEmailSearch',
             'acceptDirectInvites', 'updatedAt'
           ])
           && data.keys().hasOnly([
             'uid', 'displayName', 'displayNameLower', 'username', 'usernameLower',
-            'photoURL', 'hasVerifiedEmail', 'allowProfileSearch', 'allowEmailSearch',
+            'photoURL', 'hasVerifiedEmail', 'searchVisibility', 'allowProfileSearch', 'allowEmailSearch',
             'acceptDirectInvites', 'updatedAt'
           ])
           && data.uid == targetUid
@@ -819,7 +849,9 @@ service cloud.firestore {
           && (data.usernameLower == null || (data.usernameLower is string && data.usernameLower.size() <= 30))
           && (data.photoURL == null || (data.photoURL is string && data.photoURL.size() <= 1024))
           && data.hasVerifiedEmail is bool
+          && data.searchVisibility in ['everyone', 'exact', 'off']
           && data.allowProfileSearch is bool
+          && data.allowProfileSearch == (data.searchVisibility != 'off')
           && data.allowEmailSearch is bool
           && data.acceptDirectInvites is bool
           && data.updatedAt is string
@@ -830,11 +862,18 @@ service cloud.firestore {
         && isValidId(targetUid)
         && (
           isOwner(targetUid)
-          || resource.data.allowProfileSearch == true
-          || resource.data.allowEmailSearch == true
+          || (
+            'searchVisibility' in resource.data
+              ? resource.data.searchVisibility in ['everyone', 'exact']
+              : (resource.data.allowProfileSearch == true || resource.data.allowEmailSearch == true)
+          )
         );
 
-      allow list: if isSignedIn() && resource.data.allowProfileSearch == true;
+      allow list: if isSignedIn()
+        && (
+          ('searchVisibility' in resource.data && resource.data.searchVisibility in ['everyone', 'exact'])
+          || (!('searchVisibility' in resource.data) && resource.data.allowProfileSearch == true)
+        );
 
       allow create, update: if isOwner(targetUid)
         && isValidId(targetUid)
@@ -853,7 +892,7 @@ service cloud.firestore {
 
       allow get: if isSignedIn() && isValidSha256Hex(emailHash);
 
-      allow create: if isSignedIn()
+      allow create: if hasVerifiedAuthEmail()
         && isValidSha256Hex(emailHash)
         && request.resource.data.keys().hasAll(['uid', 'updatedAt'])
         && request.resource.data.keys().hasOnly(['uid', 'updatedAt'])
@@ -861,7 +900,7 @@ service cloud.firestore {
         && request.resource.data.updatedAt is string
         && request.resource.data.updatedAt.size() <= 64;
 
-      allow update: if isSignedIn()
+      allow update: if hasVerifiedAuthEmail()
         && isValidSha256Hex(emailHash)
         && resource.data.uid == request.auth.uid
         && request.resource.data.keys().hasAll(['uid', 'updatedAt'])

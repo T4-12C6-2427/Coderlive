@@ -34,6 +34,9 @@ import {
   Lock,
   Inbox,
   KeyRound,
+  FolderArchive,
+  RotateCcw,
+  PanelLeftOpen,
 } from 'lucide-react';
 import {
   LayoutMode,
@@ -66,6 +69,8 @@ export interface HeaderProps {
   onClear: () => void;
   onCopy: () => void;
   onOpenDownload: () => void;
+  onExportZip?: () => void;
+  onResetSampleProject?: () => void;
   onFormatCode?: () => void;
   layout: LayoutMode;
   onToggleLayout: () => void;
@@ -91,6 +96,8 @@ export interface HeaderProps {
   onOpenCommandPalette?: () => void;
   onGoHome?: () => void;
   closeMenusNonce?: number;
+  isActivityBarVisible?: boolean;
+  onToggleActivityBar?: () => void;
 
   // Cloud / Project / Auth props
   currentProjectTitle: string;
@@ -144,6 +151,8 @@ export const Header: React.FC<HeaderProps> = ({
   onClear,
   onCopy,
   onOpenDownload,
+  onExportZip,
+  onResetSampleProject,
   onFormatCode,
   layout,
   onToggleLayout,
@@ -163,6 +172,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenCommandPalette,
   onGoHome,
   closeMenusNonce = 0,
+  isActivityBarVisible = true,
+  onToggleActivityBar,
   currentProjectTitle,
   currentProjectDescription,
   onUpdateProjectTitle,
@@ -427,6 +438,21 @@ export const Header: React.FC<HeaderProps> = ({
               </span>
             </div>
           </a>
+
+          {/* Reopen Activity Bar button when left sidebar is collapsed */}
+          {!isSharedView && !isActivityBarVisible && onToggleActivityBar && (
+            <div className="hidden md:flex flex-shrink-0">
+              <IconButton
+                size="sm"
+                variant="secondary"
+                onClick={onToggleActivityBar}
+                tooltip="Mở thanh công cụ bên"
+                aria-label="Mở thanh công cụ bên"
+              >
+                <PanelLeftOpen className="w-4 h-4 text-accent" strokeWidth={1.75} />
+              </IconButton>
+            </div>
+          )}
 
           {/* View Switcher: Segmented Control */}
           {!isSharedView && (
@@ -1000,7 +1026,7 @@ export const Header: React.FC<HeaderProps> = ({
               <Kbd>Ctrl+Shift+C</Kbd>
             </button>
 
-            {/* Download */}
+            {/* Download HTML */}
             <button
               type="button"
               disabled={isCodeEmpty}
@@ -1022,6 +1048,38 @@ export const Header: React.FC<HeaderProps> = ({
                 <span>Tải xuống (.html/.htm)</span>
               </div>
             </button>
+
+            {/* Export ZIP */}
+            {onExportZip && (
+              <button
+                type="button"
+                onClick={() => {
+                  onExportZip();
+                  setShowMoreDropdown(false);
+                }}
+                className="touch-target-h w-full text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-secondary hover:text-primary hover:bg-[var(--border-subtle)] flex items-center gap-2 transition-colors cursor-pointer"
+                role="menuitem"
+              >
+                <FolderArchive className="w-3.5 h-3.5 text-accent" strokeWidth={1.5} />
+                <span>Xuất dự án (.zip)</span>
+              </button>
+            )}
+
+            {/* Reset Sample Project */}
+            {onResetSampleProject && (
+              <button
+                type="button"
+                onClick={() => {
+                  onResetSampleProject();
+                  setShowMoreDropdown(false);
+                }}
+                className="touch-target-h w-full text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-secondary hover:text-primary hover:bg-[var(--border-subtle)] flex items-center gap-2 transition-colors cursor-pointer"
+                role="menuitem"
+              >
+                <RotateCcw className="w-3.5 h-3.5 text-muted" strokeWidth={1.5} />
+                <span>Khôi phục dự án mẫu...</span>
+              </button>
+            )}
 
             {/* Format code */}
             {onFormatCode && (

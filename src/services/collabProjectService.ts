@@ -1,6 +1,7 @@
 import { User } from 'firebase/auth';
 import {
   collection,
+  collectionGroup,
   doc,
   getDoc,
   getDocs,
@@ -16,6 +17,7 @@ import {
   Unsubscribe,
   QueryConstraint,
   Timestamp,
+  serverTimestamp,
   writeBatch,
   runTransaction,
 } from 'firebase/firestore';
@@ -36,13 +38,74 @@ import {
   Project,
   UserInviteInboxItem,
   UserSearchResult,
+  VfsNode,
 } from '../types';
 import {
   decodeCollabStateToCode,
   encodeInitialCollabState,
 } from '../lib/collabYjsHelpers';
 import { getSnapshotCursor } from '../lib/CollabProvider';
-import { getAccountIdentity, maskEmail } from '../lib/usernameAuth';
+import {
+  getAccountIdentity,
+  isSyntheticUsernameEmail,
+  maskEmail,
+  USERNAME_EMAIL_DOMAIN,
+} from '../lib/usernameAuth';
+
+export class CollabCodeError extends Error {
+  code: string;
+  firebaseMessage: string;
+  indexLink: string | null;
+
+  constructor(
+    message: string,
+    code: string,
+    firebaseMessage: string,
+    indexLink: string | null = null
+  ) {
+    super(message);
+    this.name = 'CollabCodeError';
+    this.code = code;
+    this.firebaseMessage = firebaseMessage;
+    this.indexLink = indexLink;
+  }
+}
+
+function sanitizeFirebaseMessage(input: unknown): string {
+  return String(input ?? '').replace(
+    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
+    (matched) => {
+      if (
+        isSyntheticUsernameEmail(matched) ||
+        matched.toLowerCase().endsWith(`@${USERNAME_EMAIL_DOMAIN}`)
+      ) {
+        return '@[tai-khoan]';
+      }
+      return maskEmail(matched) || '[email-da-che]';
+    }
+  );
+}
+
+function extractCollabErrorInfo(err: unknown): {
+  code: string;
+  message: string;
+  indexLink: string | null;
+} {
+  const anyErr = err as { code?: unknown; firebaseMessage?: unknown; message?: unknown } | null | undefined;
+  const code = typeof anyErr?.code === 'string' && anyErr.code ? anyErr.code : 'unknown';
+  const rawMessage =
+    typeof anyErr?.firebaseMessage === 'string' && anyErr.firebaseMessage
+      ? anyErr.firebaseMessage
+      : typeof anyErr?.message === 'string' && anyErr.message
+      ? anyErr.message
+      : String(err || '');
+  const urlMatch = rawMessage.match(/https:\/\/console\.firebase\.google\.com\/[^\s"'<>)]+/i);
+  return {
+    code,
+    message: sanitizeFirebaseMessage(rawMessage),
+    indexLink: urlMatch ? urlMatch[0] : null,
+  };
+}
 
 const PENDING_INVITE_STORAGE_KEY = 'coderlive_pending_collab_invite_v1';
 
@@ -213,6 +276,7 @@ export async function createCollabProject(
     htmlCode: string;
     cssCode?: string;
     jsCode?: string;
+    vfsNodes?: Record<string, VfsNode>;
     singleEditorPerAccount?: boolean;
   }
 ): Promise<CollabProject> {
@@ -262,6 +326,7 @@ export async function createCollabProject(
       htmlCode: input.htmlCode || '',
       cssCode: input.cssCode || '',
       jsCode: input.jsCode || '',
+      vfsNodes: input.vfsNodes,
     });
 
     await setDoc(doc(db, 'collabProjects', projectId, 'snapshots', 'latest'), {
@@ -315,7 +380,8 @@ export async function syncCollabPresenceMeta(project: CollabProject): Promise<vo
  */
 export async function convertPersonalToCollabProject(
   user: User,
-  personalProject: Project
+  personalProject: Project,
+  vfsNodes?: Record<string, VfsNode>
 ): Promise<CollabProject> {
   return createCollabProject(user, {
     title: personalProject.title,
@@ -324,6 +390,7 @@ export async function convertPersonalToCollabProject(
     htmlCode: personalProject.htmlCode || '',
     cssCode: personalProject.cssCode || '',
     jsCode: personalProject.jsCode || '',
+    vfsNodes,
   });
 }
 
@@ -654,8 +721,29 @@ export async function joinCollabProjectByInvite(
       typeof inviteData.projectTitle === 'string' && inviteData.projectTitle.trim()
         ? inviteData.projectTitle.trim().slice(0, 60)
         : 'Dự án nhóm';
+    const ownerId = typeof inviteData.ownerId === 'string' ? inviteData.ownerId : '';
     try {
-      const existingReqSnap = await getDoc(reqRef).catch(() => null);
+      let existingReqSnap = null;
+      try {
+        existingReqSnap = await getDoc(reqRef);
+      } catch (reqReadErr: any) {
+        if (reqReadErr?.code !== 'not-found') {
+          if (isOfflineFirestoreError(reqReadErr)) {
+            throw new CollabCodeError(
+              'Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.',
+              'unavailable',
+              sanitizeFirebaseMessage(reqReadErr?.message)
+            );
+          }
+          if (reqReadErr?.code === 'permission-denied') {
+            throw new CollabCodeError(
+              'Không thể kiểm tra yêu cầu tham gia hiện tại (permission-denied).',
+              'permission-denied',
+              sanitizeFirebaseMessage(reqReadErr?.message)
+            );
+          }
+        }
+      }
       if (existingReqSnap?.exists() && existingReqSnap.data()?.status === 'pending') {
         return {
           status: 'pending',
@@ -665,21 +753,23 @@ export async function joinCollabProjectByInvite(
           source: 'link',
         };
       }
-      const requestPayload: CollabJoinRequest = {
+      const requestPayload = {
         requesterUid: user.uid,
         projectId,
+        ownerId,
         projectTitle,
         requesterName: profile.name,
         requesterPhotoURL: profile.photoURL,
         requesterPublicLabel: getPublicRequesterLabel(user),
-        source: 'link',
+        source: 'link' as const,
         codeUsed: null,
         inviteTokenUsed: inviteToken,
         requestedRole: assignedRole,
         assignedRole: null,
-        status: 'pending',
-        createdAt: now,
-        updatedAt: now,
+        status: 'pending' as const,
+        expiresAt: inviteData.expiresAt ?? null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
         resolvedAt: null,
         resolvedBy: null,
       };
@@ -692,9 +782,15 @@ export async function joinCollabProjectByInvite(
         source: 'link',
       };
     } catch (error: any) {
-      if (error?.code === 'permission-denied') {
-        throw new Error(
-          'Không thể gửi yêu cầu tham gia (liên kết đã hết hạn, bị làm mới, bạn đã bị chặn hoặc dự án đã đầy).'
+      if (error instanceof CollabCodeError) {
+        throw error;
+      }
+      const errInfo = extractCollabErrorInfo(error);
+      if (errInfo.code === 'permission-denied') {
+        throw new CollabCodeError(
+          'Không thể gửi yêu cầu tham gia (liên kết đã hết hạn, bị làm mới, bạn đã bị chặn hoặc dự án đã đầy).',
+          errInfo.code,
+          errInfo.message
         );
       }
       handleFirestoreError(error, OperationType.WRITE, `collabProjects/${projectId}/joinRequests/${user.uid}`);
@@ -931,8 +1027,11 @@ export async function updateCollabJoinCodeSettings(
   const projectRef = doc(db, 'collabProjects', project.id);
   const docPath = `collabProjects/${project.id}`;
 
-  // Khi tắt mã dự án: xóa ngay tài liệu joinCodes/{code} và đặt joinCode = null
+  // Khi tắt mã dự án: kiểm tra joinCodes/{code} có tồn tại không rồi mới xóa để tránh permission-denied khi doc đã bị xóa trước
   if (!nextEnabled) {
+    const oldCodeRef = project.joinCode ? doc(db, 'joinCodes', project.joinCode) : null;
+    const oldCodeSnap = oldCodeRef ? await getDoc(oldCodeRef).catch(() => null) : null;
+
     const batch = writeBatch(db);
     batch.update(projectRef, {
       joinCode: null,
@@ -942,8 +1041,8 @@ export async function updateCollabJoinCodeSettings(
       joinCodeExpiryPreset: nextPreset,
       updatedAt: now,
     });
-    if (project.joinCode) {
-      batch.delete(doc(db, 'joinCodes', project.joinCode));
+    if (oldCodeRef && oldCodeSnap?.exists()) {
+      batch.delete(oldCodeRef);
     }
     try {
       await batch.commit();
@@ -955,13 +1054,24 @@ export async function updateCollabJoinCodeSettings(
         joinCodeExpiryPreset: nextPreset,
       };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
+      const info = extractCollabErrorInfo(error);
+      console.error(`[Firestore:UPDATE] Lỗi tắt mã dự án tại "${docPath}":`, error);
+      throw new CollabCodeError(
+        'Không thể tắt mã dự án trên máy chủ. Vui lòng thử lại.',
+        info.code,
+        info.message,
+        info.indexLink
+      );
     }
   }
 
   const wasExpired =
     typeof project.joinCodeExpiresAt === 'number' && project.joinCodeExpiresAt <= nowMs;
-  const needsNewCode = Boolean(options.regenerateCode || !project.joinCode || wasExpired);
+  const normalizedExistingCode =
+    typeof project.joinCode === 'string' && /^[0-9]{4}$/.test(project.joinCode)
+      ? project.joinCode
+      : null;
+  const needsNewCode = Boolean(options.regenerateCode || !normalizedExistingCode || wasExpired);
   const shouldRefreshExpiry =
     needsNewCode ||
     options.joinCodeExpiryPreset !== undefined ||
@@ -975,8 +1085,8 @@ export async function updateCollabJoinCodeSettings(
   const nextExpiresMs = nextExpiresTimestamp ? nextExpiresTimestamp.toMillis() : null;
   const ownerProfile = buildMemberProfile(user);
 
-  if (!needsNewCode && project.joinCode) {
-    const existingCode = project.joinCode;
+  if (!needsNewCode && normalizedExistingCode) {
+    const existingCode = normalizedExistingCode;
     const batch = writeBatch(db);
     batch.update(projectRef, {
       joinCode: existingCode,
@@ -1009,14 +1119,21 @@ export async function updateCollabJoinCodeSettings(
         joinCodeExpiryPreset: nextPreset,
       };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, docPath);
+      const info = extractCollabErrorInfo(error);
+      console.error(`[Firestore:UPDATE] Lỗi cập nhật mã dự án tại "${docPath}":`, error);
+      throw new CollabCodeError(
+        'Không thể cập nhật mã dự án. Vui lòng thử lại.',
+        info.code,
+        info.message,
+        info.indexLink
+      );
     }
   }
 
   // Dùng transaction kiểm tra trùng lặp nguyên tử để chọn mã 4 chữ số duy nhất đang hoạt động
   for (let attempt = 0; attempt < 15; attempt++) {
     const candidate = generateRandomFourDigitCandidate();
-    if (project.joinCode && candidate === project.joinCode) continue;
+    if (normalizedExistingCode && candidate === normalizedExistingCode) continue;
 
     try {
       await runTransaction(db, async (tx) => {
@@ -1025,6 +1142,12 @@ export async function updateCollabJoinCodeSettings(
         if (existingCodeSnap.exists()) {
           throw new Error('JOIN_CODE_COLLISION');
         }
+
+        const oldCodeRef =
+          normalizedExistingCode && normalizedExistingCode !== candidate
+            ? doc(db!, 'joinCodes', normalizedExistingCode)
+            : null;
+        const oldCodeSnap = oldCodeRef ? await tx.get(oldCodeRef) : null;
 
         tx.set(candidateRef, {
           code: candidate,
@@ -1049,8 +1172,8 @@ export async function updateCollabJoinCodeSettings(
           updatedAt: now,
         });
 
-        if (project.joinCode && project.joinCode !== candidate) {
-          tx.delete(doc(db!, 'joinCodes', project.joinCode));
+        if (oldCodeRef && oldCodeSnap?.exists()) {
+          tx.delete(oldCodeRef);
         }
       });
 
@@ -1065,7 +1188,14 @@ export async function updateCollabJoinCodeSettings(
       if (err?.message === 'JOIN_CODE_COLLISION') {
         continue;
       }
-      handleFirestoreError(err, OperationType.UPDATE, docPath);
+      const info = extractCollabErrorInfo(err);
+      console.error(`[Firestore:UPDATE] Lỗi tạo mã dự án mới tại "${docPath}":`, err);
+      throw new CollabCodeError(
+        'Không thể tạo mã dự án mới trên máy chủ. Vui lòng thử lại.',
+        info.code,
+        info.message,
+        info.indexLink
+      );
     }
   }
 
@@ -1078,8 +1208,13 @@ export async function updateCollabJoinCodeSettings(
 export async function cleanupExpiredJoinCode(project: CollabProject): Promise<void> {
   if (!db || !project.joinCode) return;
   const now = new Date().toISOString();
+  const codeRef = doc(db, 'joinCodes', project.joinCode);
+  const codeSnap = await getDoc(codeRef).catch(() => null);
+
   const batch = writeBatch(db);
-  batch.delete(doc(db, 'joinCodes', project.joinCode));
+  if (codeSnap?.exists()) {
+    batch.delete(codeRef);
+  }
   batch.update(doc(db, 'collabProjects', project.id), {
     joinCode: null,
     joinCodeEnabled: false,
@@ -1099,7 +1234,11 @@ export async function requestJoinByProjectCode(
   if (!db) throw new Error('Cơ sở dữ liệu Firestore chưa sẵn sàng');
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    throw new Error('Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.');
+    throw new CollabCodeError(
+      'Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.',
+      'unavailable',
+      'Trình duyệt đang ngoại tuyến (navigator.onLine === false).'
+    );
   }
 
   const attemptState = getJoinCodeAttemptStatus(user.uid);
@@ -1109,7 +1248,7 @@ export async function requestJoinByProjectCode(
     );
   }
 
-  const code = rawCode.replace(/\D/g, '').trim();
+  const code = String(rawCode).replace(/\D/g, '').trim();
   if (!/^[0-9]{4}$/.test(code)) {
     throw new Error('Mã dự án phải gồm đúng 4 chữ số.');
   }
@@ -1118,11 +1257,28 @@ export async function requestJoinByProjectCode(
   let codeSnap;
   try {
     codeSnap = await getDoc(codeRef);
-  } catch (error) {
+  } catch (error: any) {
     if (isOfflineFirestoreError(error)) {
-      throw new Error('Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.');
+      throw new CollabCodeError(
+        'Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.',
+        'unavailable',
+        sanitizeFirebaseMessage(error?.message)
+      );
     }
-    handleFirestoreError(error, OperationType.GET, `joinCodes/${code}`);
+    const info = extractCollabErrorInfo(error);
+    console.error(`[Firestore:GET] Lỗi đọc joinCodes/${code}:`, error);
+    if (info.code === 'permission-denied') {
+      throw new CollabCodeError(
+        'Không có quyền tra cứu mã dự án trên Firestore. Vui lòng kiểm tra Firestore Rules.',
+        info.code,
+        info.message
+      );
+    }
+    throw new CollabCodeError(
+      'Không thể kiểm tra mã dự án lúc này. Vui lòng thử lại.',
+      info.code,
+      info.message
+    );
   }
 
   const codeData = codeSnap.exists() ? codeSnap.data() : null;
@@ -1144,6 +1300,7 @@ export async function requestJoinByProjectCode(
   resetJoinCodeAttempts(user.uid);
 
   const projectId = String(codeData.projectId);
+  const ownerId = String(codeData.ownerId || '');
   const projectTitle =
     typeof codeData.projectTitle === 'string' && codeData.projectTitle.trim()
       ? codeData.projectTitle.trim().slice(0, 60)
@@ -1164,12 +1321,33 @@ export async function requestJoinByProjectCode(
     // Không phải thành viên -> tiếp tục tạo yêu cầu tham gia
   }
 
-  const now = new Date().toISOString();
   const profile = buildMemberProfile(user);
   const reqRef = doc(db, 'collabProjects', projectId, 'joinRequests', user.uid);
 
   try {
-    const existingReqSnap = await getDoc(reqRef).catch(() => null);
+    let existingReqSnap = null;
+    try {
+      existingReqSnap = await getDoc(reqRef);
+    } catch (reqReadErr: any) {
+      if (reqReadErr?.code !== 'not-found') {
+        if (isOfflineFirestoreError(reqReadErr)) {
+          throw new CollabCodeError(
+            'Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.',
+            'unavailable',
+            sanitizeFirebaseMessage(reqReadErr?.message)
+          );
+        }
+        if (reqReadErr?.code === 'permission-denied') {
+          const info = extractCollabErrorInfo(reqReadErr);
+          throw new CollabCodeError(
+            'Không thể kiểm tra yêu cầu tham gia hiện tại (permission-denied).',
+            info.code,
+            info.message
+          );
+        }
+      }
+    }
+
     if (existingReqSnap?.exists() && existingReqSnap.data()?.status === 'pending') {
       return {
         status: 'pending',
@@ -1181,21 +1359,23 @@ export async function requestJoinByProjectCode(
       };
     }
 
-    const requestPayload: CollabJoinRequest = {
+    const requestPayload = {
       requesterUid: user.uid,
       projectId,
+      ownerId,
       projectTitle,
       requesterName: profile.name,
       requesterPhotoURL: profile.photoURL,
       requesterPublicLabel: getPublicRequesterLabel(user),
-      source: 'code',
+      source: 'code' as const,
       codeUsed: code,
       inviteTokenUsed: null,
       requestedRole,
       assignedRole: null,
-      status: 'pending',
-      createdAt: now,
-      updatedAt: now,
+      status: 'pending' as const,
+      expiresAt: codeData.expiresAt ?? null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
       resolvedAt: null,
       resolvedBy: null,
     };
@@ -1210,22 +1390,50 @@ export async function requestJoinByProjectCode(
       alreadyPending: false,
     };
   } catch (error: any) {
-    if (isOfflineFirestoreError(error)) {
-      throw new Error('Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.');
+    if (error instanceof CollabCodeError) {
+      throw error;
     }
-    if (error?.code === 'permission-denied') {
-      throw new Error(
-        'Không thể gửi yêu cầu tham gia: dự án đã đủ thành viên, bạn đã bị chặn khỏi dự án này hoặc mã không đúng hoặc đã hết hạn.'
+    if (isOfflineFirestoreError(error)) {
+      throw new CollabCodeError(
+        'Bạn đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.',
+        'unavailable',
+        sanitizeFirebaseMessage(error?.message)
       );
     }
-    handleFirestoreError(error, OperationType.WRITE, `collabProjects/${projectId}/joinRequests/${user.uid}`);
+    const info = extractCollabErrorInfo(error);
+    console.error(
+      `[Firestore:WRITE] Lỗi tạo joinRequest tại "collabProjects/${projectId}/joinRequests/${user.uid}":`,
+      error
+    );
+    if (info.code === 'permission-denied') {
+      throw new CollabCodeError(
+        'Không thể gửi yêu cầu tham gia: dự án đã đủ thành viên, bạn đã bị chặn khỏi dự án này hoặc mã không đúng hoặc đã hết hạn.',
+        info.code,
+        info.message
+      );
+    }
+    throw new CollabCodeError(
+      'Không thể gửi yêu cầu tham gia lúc này. Vui lòng thử lại.',
+      info.code,
+      info.message
+    );
   }
 }
 
+function normalizeTimestampToIso(val: unknown): string {
+  const ms = parseTimestampToMs(val);
+  if (ms !== null) {
+    return new Date(ms).toISOString();
+  }
+  return new Date().toISOString();
+}
+
 function normalizeJoinRequest(data: Record<string, any>): CollabJoinRequest {
+  const resolvedMs = parseTimestampToMs(data.resolvedAt);
   return {
     requesterUid: String(data.requesterUid || ''),
     projectId: String(data.projectId || ''),
+    ownerId: String(data.ownerId || ''),
     projectTitle: String(data.projectTitle || 'Dự án nhóm'),
     requesterName: String(data.requesterName || 'Thành viên'),
     requesterPhotoURL: typeof data.requesterPhotoURL === 'string' ? data.requesterPhotoURL : null,
@@ -1240,9 +1448,10 @@ function normalizeJoinRequest(data: Record<string, any>): CollabJoinRequest {
       data.status === 'approved' || data.status === 'rejected' || data.status === 'cancelled'
         ? data.status
         : 'pending',
-    createdAt: String(data.createdAt || new Date().toISOString()),
-    updatedAt: String(data.updatedAt || new Date().toISOString()),
-    resolvedAt: typeof data.resolvedAt === 'string' ? data.resolvedAt : null,
+    expiresAt: parseTimestampToMs(data.expiresAt),
+    createdAt: normalizeTimestampToIso(data.createdAt),
+    updatedAt: normalizeTimestampToIso(data.updatedAt),
+    resolvedAt: resolvedMs !== null ? new Date(resolvedMs).toISOString() : null,
     resolvedBy: typeof data.resolvedBy === 'string' ? data.resolvedBy : null,
   };
 }
@@ -1285,7 +1494,13 @@ export async function cancelOwnJoinRequest(projectId: string, uid: string): Prom
   try {
     await deleteDoc(doc(db, 'collabProjects', projectId, 'joinRequests', uid));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, `collabProjects/${projectId}/joinRequests/${uid}`);
+    const info = extractCollabErrorInfo(error);
+    console.error(`[Firestore:DELETE] Lỗi hủy joinRequest:`, error);
+    throw new CollabCodeError(
+      'Không thể hủy yêu cầu tham gia lúc này. Vui lòng thử lại.',
+      info.code,
+      info.message
+    );
   }
 }
 
@@ -1304,8 +1519,81 @@ export async function fetchJoinedCollabProject(projectId: string): Promise<Colla
 }
 
 /**
- * MỘT listener thời gian thực duy nhất lắng nghe danh sách yêu cầu đang chờ duyệt (dành cho chủ dự án).
- * Sử dụng composite index (status ASC, createdAt DESC); nếu index chưa được tạo trên Console sẽ tự lùi về truy vấn đơn và sắp xếp trên client để không gián đoạn trải nghiệm.
+ * MỘT listener thời gian thực duy nhất lắng nghe toàn bộ yêu cầu đang chờ duyệt của tất cả dự án do chủ sở hữu quản lý (collectionGroup).
+ * Sử dụng composite index COLLECTION_GROUP (ownerId ASC, status ASC, createdAt DESC);
+ * nếu index chưa sẵn sàng trên Console sẽ tự lùi về truy vấn không orderBy và sắp xếp trên client.
+ */
+export function subscribeOwnerPendingJoinRequests(
+  ownerUid: string,
+  onData: (requests: CollabJoinRequest[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  if (!db || !ownerUid) {
+    onData([]);
+    return () => {};
+  }
+
+  let activeUnsub: Unsubscribe | null = null;
+  let disposed = false;
+
+  const indexedQuery = query(
+    collectionGroup(db, 'joinRequests'),
+    where('ownerId', '==', ownerUid),
+    where('status', '==', 'pending'),
+    orderBy('createdAt', 'desc')
+  );
+
+  const attachFallbackListener = () => {
+    if (disposed || !db) return;
+    const fallbackQuery = query(
+      collectionGroup(db, 'joinRequests'),
+      where('ownerId', '==', ownerUid),
+      where('status', '==', 'pending')
+    );
+    activeUnsub = onSnapshot(
+      fallbackQuery,
+      (snapshot) => {
+        const list = snapshot.docs
+          .map((d) => normalizeJoinRequest(d.data()))
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        onData(list);
+      },
+      (fallbackErr) => {
+        console.error('[Collab:ownerJoinRequests] Lỗi fallback collectionGroup listener:', fallbackErr);
+        onError?.(fallbackErr);
+      }
+    );
+  };
+
+  activeUnsub = onSnapshot(
+    indexedQuery,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) => normalizeJoinRequest(d.data()));
+      onData(list);
+    },
+    (error: any) => {
+      if (error?.code === 'failed-precondition') {
+        console.warn(
+          '[Collab:ownerJoinRequests] Thiếu COLLECTION_GROUP composite index (ownerId ASC, status ASC, createdAt DESC). Đang dùng sắp xếp tạm trên trình duyệt.',
+          error.message
+        );
+        activeUnsub = null;
+        attachFallbackListener();
+        return;
+      }
+      console.error('[Collab:ownerJoinRequests] Lỗi lắng nghe collectionGroup joinRequests:', error);
+      onError?.(error);
+    }
+  );
+
+  return () => {
+    disposed = true;
+    activeUnsub?.();
+  };
+}
+
+/**
+ * Listener theo từng dự án riêng lẻ (giữ lại cho trường hợp cần lọc cục bộ một dự án)
  */
 export function subscribePendingJoinRequests(
   projectId: string,
@@ -1448,7 +1736,7 @@ export async function approveJoinRequest(
     assignedRole,
     resolvedAt: now,
     resolvedBy: ownerUid,
-    updatedAt: now,
+    updatedAt: serverTimestamp(),
   });
 
   const docPath = `collabProjects/${project.id}/joinRequests/${request.requesterUid}`;
@@ -1460,7 +1748,13 @@ export async function approveJoinRequest(
       }).catch(() => {});
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+    const info = extractCollabErrorInfo(error);
+    console.error(`[Firestore:UPDATE] Lỗi chấp nhận yêu cầu tại "${docPath}":`, error);
+    throw new CollabCodeError(
+      'Không thể chấp nhận yêu cầu tham gia lúc này. Vui lòng thử lại.',
+      info.code,
+      info.message
+    );
   }
 }
 
@@ -1481,10 +1775,16 @@ export async function rejectJoinRequest(
       assignedRole: null,
       resolvedAt: now,
       resolvedBy: ownerUid,
-      updatedAt: now,
+      updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+    const info = extractCollabErrorInfo(error);
+    console.error(`[Firestore:UPDATE] Lỗi từ chối yêu cầu tại "${docPath}":`, error);
+    throw new CollabCodeError(
+      'Không thể từ chối yêu cầu tham gia lúc này. Vui lòng thử lại.',
+      info.code,
+      info.message
+    );
   }
 }
 
@@ -1518,14 +1818,20 @@ export async function blockAndRejectJoinRequest(
     assignedRole: null,
     resolvedAt: now,
     resolvedBy: ownerUid,
-    updatedAt: now,
+    updatedAt: serverTimestamp(),
   });
 
   const docPath = `collabProjects/${projectId}/blockedUsers/${request.requesterUid}`;
   try {
     await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, docPath);
+    const info = extractCollabErrorInfo(error);
+    console.error(`[Firestore:WRITE] Lỗi chặn người gửi yêu cầu tại "${docPath}":`, error);
+    throw new CollabCodeError(
+      'Không thể chặn người dùng này lúc này. Vui lòng thử lại.',
+      info.code,
+      info.message
+    );
   }
 }
 

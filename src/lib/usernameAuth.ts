@@ -289,6 +289,23 @@ export function getUserDiagnosticLabel(user: UserLikeForIdentity | null | undefi
   return identity.displayLabel;
 }
 
+export function getMaskedUserDiagnosticLabel(user: UserLikeForIdentity | null | undefined): string {
+  if (!user) return 'Khách (Guest)';
+  const identity = getAccountIdentity(user);
+  const maskedGoogle = maskEmail(identity.googleEmail);
+  const maskedPublic = maskEmail(identity.publicEmail);
+  if (identity.username && maskedGoogle) {
+    return `@${identity.username} (${maskedGoogle})`;
+  }
+  if (identity.username) {
+    return `@${identity.username}`;
+  }
+  if (maskedPublic) {
+    return maskedPublic;
+  }
+  return identity.displayLabel;
+}
+
 export interface ParsedLoginIdentifier {
   kind: 'email' | 'username';
   normalizedInput: string;

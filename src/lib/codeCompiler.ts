@@ -23,6 +23,7 @@ export interface CompiledPreviewResult {
 
 export interface MappedLocation {
   tab: EditorTab | null;
+  filePath?: string | null;
   line: number | null;
   col: number | null;
   stack: string | null;
@@ -57,11 +58,23 @@ function countLines(text: string): number {
   return count;
 }
 
-function buildRuntimeCaptureScript(channelToken: string): string {
+export interface RuntimeCaptureOptions {
+  currentHtmlPath?: string | null;
+  enableNavigation?: boolean;
+}
+
+export function buildRuntimeCaptureScript(
+  channelToken: string,
+  options?: RuntimeCaptureOptions
+): string {
   const tokenLiteral = JSON.stringify(channelToken);
+  const currentPathLiteral = JSON.stringify(options?.currentHtmlPath || '');
+  const enableNavLiteral = options?.enableNavigation ? 'true' : 'false';
   return `<script data-coderlive-runtime="1">
 (function() {
   var CHANNEL_TOKEN = ${tokenLiteral};
+  var CURRENT_HTML_PATH = ${currentPathLiteral};
+  var ENABLE_NAV = ${enableNavLiteral};
   var HOST_FILTER = ['chrome-extension://', 'moz-extension://', 'safari-extension://', 'safari-web-extension://', 'edge-extension://', '/@vite/', '/@fs/', '/node_modules/'];
 
   function isIgnoredSource(src) {
@@ -223,6 +236,50 @@ function buildRuntimeCaptureScript(channelToken: string): string {
     var stack = extractStackFromArgs(arguments);
     emit({ sourceType: 'console', type: 'error', message: formatArgs(arguments), url: '', line: null, col: null, stack: stack });
   };
+
+  if (ENABLE_NAV) {
+    document.addEventListener('click', function(e) {
+      try {
+        if (!e || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+        var target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        var anchor = target.closest('a[href]');
+        if (!anchor) return;
+        var rawHref = (anchor.getAttribute('href') || '').trim();
+        if (!rawHref) return;
+        if (rawHref.charAt(0) === '#') {
+          var targetId = rawHref.slice(1);
+          if (targetId) {
+            var el = document.getElementById(targetId) || document.querySelector('[name="' + targetId.replace(/"/g, '\\"') + '"]');
+            if (el && typeof el.scrollIntoView === 'function') {
+              e.preventDefault();
+              el.scrollIntoView({ behavior: 'smooth' });
+            }
+          }
+          return;
+        }
+        if (/^(javascript:|mailto:|tel:|data:|blob:)/i.test(rawHref)) {
+          if (/^javascript:/i.test(rawHref)) return;
+          e.preventDefault();
+          emit({ sourceType: 'console', type: 'info', message: 'Liên kết (' + rawHref + ') bị chặn trong khung xem trước sandbox.' });
+          return;
+        }
+        if (/^(https?:)?\/\//i.test(rawHref)) {
+          e.preventDefault();
+          emit({ sourceType: 'console', type: 'info', message: 'Liên kết ngoài không thể mở trong khung xem trước sandbox: ' + rawHref });
+          return;
+        }
+        e.preventDefault();
+        emit({
+          sourceType: 'navigate',
+          type: 'info',
+          message: rawHref,
+          url: CURRENT_HTML_PATH,
+          resourceUrl: rawHref
+        });
+      } catch (navErr) {}
+    }, true);
+  }
 })();
 </script>`;
 }
@@ -606,7 +663,19 @@ export function mapPreviewLocationToTab(
   const htmlMax = Math.max(1, countLines(htmlCode));
   const cssMax = Math.max(1, countLines(cssCode));
 
-  // 1. Nếu URL trực tiếp là sourceURL của JS tab
+  // 1. Nếu URL trực tiếp là sourceURL của JS tab hoặc tệp VFS
+  if (url && url.startsWith('vfs:') && line && line > 0) {
+    const vfsPath = url.slice(4);
+    return {
+      tab: 'js',
+      filePath: vfsPath,
+      line: Math.max(1, line),
+      col: col && col > 0 ? col : 1,
+      stack: sanitizeStackForDisplay(stack, sourceMap),
+      isInternalOrExtension: false,
+    };
+  }
+
   if (url && url.includes('coderlive-tab-js.js') && line && line > 0) {
     const mappedLine = Math.min(jsMax, Math.max(1, line));
     return {
@@ -622,6 +691,18 @@ export function mapPreviewLocationToTab(
   const frames = parseStackFrames(stack);
   for (const frame of frames) {
     if (isExtensionOrHostUrl(frame.source)) continue;
+
+    if (frame.source.startsWith('vfs:')) {
+      const vfsPath = frame.source.slice(4);
+      return {
+        tab: 'js',
+        filePath: vfsPath,
+        line: Math.max(1, frame.line),
+        col: frame.col,
+        stack: sanitizeStackForDisplay(stack, sourceMap),
+        isInternalOrExtension: false,
+      };
+    }
 
     if (frame.source.includes('coderlive-tab-js.js')) {
       const mappedLine = Math.min(jsMax, Math.max(1, frame.line));

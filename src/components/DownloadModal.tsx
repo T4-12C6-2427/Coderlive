@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Download, X, FileCode, Check } from 'lucide-react';
+import { Download, X, FileCode, Check, FolderArchive } from 'lucide-react';
 
 interface DownloadModalProps {
   isOpen: boolean;
@@ -7,6 +7,7 @@ interface DownloadModalProps {
   defaultTitle: string;
   code?: string;
   getCode?: () => string;
+  onExportZip?: () => void;
 }
 
 export const DownloadModal: React.FC<DownloadModalProps> = ({
@@ -15,6 +16,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
   defaultTitle,
   code = '',
   getCode,
+  onExportZip,
 }) => {
   const [extension, setExtension] = useState<'.html' | '.htm'>('.html');
   const [fileName, setFileName] = useState('index');
@@ -159,14 +161,31 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
         </div>
 
         {/* Action Buttons */}
-        <div className="flex items-center justify-end touch-gap gap-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="touch-target-h px-4 py-2 text-xs font-medium text-secondary hover:text-primary bg-panel hover:bg-elevated rounded-[var(--radius-sm)] transition-colors border border-default cursor-pointer"
-          >
-            Hủy
-          </button>
+        <div className="flex flex-wrap items-center justify-between touch-gap gap-2">
+          {onExportZip ? (
+            <button
+              type="button"
+              onClick={() => {
+                onExportZip();
+                onClose();
+              }}
+              className="touch-target-h flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-accent bg-accent-soft hover:bg-hover rounded-[var(--radius-sm)] border border-[var(--accent-base)]/30 transition-colors cursor-pointer"
+            >
+              <FolderArchive className="w-3.5 h-3.5" />
+              <span>Xuất cả thư mục (.zip)</span>
+            </button>
+          ) : (
+            <span />
+          )}
+
+          <div className="flex items-center touch-gap gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="touch-target-h px-4 py-2 text-xs font-medium text-secondary hover:text-primary bg-panel hover:bg-elevated rounded-[var(--radius-sm)] transition-colors border border-default cursor-pointer"
+            >
+              Hủy
+            </button>
           <button
             type="button"
             onClick={handleDownload}
@@ -182,9 +201,10 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
               <>
                 <Download className="w-4 h-4" />
                 <span>Tải tệp ngay</span>
-              </>
-            )}
-          </button>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
     </div>

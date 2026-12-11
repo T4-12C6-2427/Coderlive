@@ -19,9 +19,34 @@ import { db, firestorePersistenceMode, FirestorePersistenceMode } from './fireba
 import {
   applyStringDiffToYText,
   base64ToUint8Array,
+  CANONICAL_CSS_DIR_ID,
+  CANONICAL_CSS_FILE_ID,
+  CANONICAL_HTML_FILE_ID,
+  CANONICAL_JS_DIR_ID,
+  CANONICAL_JS_FILE_ID,
+  getYTextNameForVfsFile,
+  parseVfsNodeMeta,
+  serializeVfsNodeMeta,
   uint8ToBase64,
+  YJS_VFS_INIT_KEY,
+  YJS_VFS_MAP_NAME,
 } from './collabYjsHelpers';
-import { CollabRole, CollabSyncState, EditorTab, PresenceUser } from '../types';
+import {
+  createNodesAtPath,
+  getEditorTabForLanguage,
+  getFileLanguageFromName,
+  getFolderDescendantIds,
+  isDescendantOrSelf,
+  validateNodeName,
+} from './vfsUtils';
+import {
+  CollabRole,
+  CollabSyncState,
+  EditorTab,
+  PresenceUser,
+  VfsNode,
+  VfsNodeType,
+} from '../types';
 
 export const COLLAB_REMOTE_ORIGIN = Symbol('collab-firestore-remote');
 export const COLLAB_LOCAL_BULK_ORIGIN = Symbol('collab-local-bulk');
@@ -48,6 +73,7 @@ const OFFLINE_QUEUE_KEY_PREFIX = 'coderlive_collab_offline_queue_v1_';
 
 export interface RemoteTextInsert {
   tab: EditorTab;
+  fileId?: string;
   from: number;
   to: number;
 }
@@ -154,6 +180,7 @@ export interface CollabProviderOptions {
   onSyncStateChange?: (state: CollabSyncState) => void;
   onSnapshotReady?: () => void;
   onCodeChange?: (code: { htmlCode: string; cssCode: string; jsCode: string }) => void;
+  onVfsChange?: (nodes: Record<string, VfsNode>, isInitialized: boolean) => void;
   onRemoteInsert?: (inserts: RemoteTextInsert[]) => void;
   onError?: (message: string) => void;
   onSizeWarning?: (message: string) => void;
@@ -177,6 +204,7 @@ export class CollabProvider {
   public readonly yHtml: Y.Text;
   public readonly yCss: Y.Text;
   public readonly yJs: Y.Text;
+  public readonly yVfsNodes: Y.Map<string>;
   public readonly undoManagers: Record<EditorTab, Y.UndoManager>;
   public readonly localClientId: number;
 
@@ -184,10 +212,14 @@ export class CollabProvider {
   private onSyncStateChange?: (state: CollabSyncState) => void;
   private onSnapshotReady?: () => void;
   private onCodeChange?: (code: { htmlCode: string; cssCode: string; jsCode: string }) => void;
+  private onVfsChange?: (nodes: Record<string, VfsNode>, isInitialized: boolean) => void;
   private onRemoteInsert?: (inserts: RemoteTextInsert[]) => void;
   private onError?: (message: string) => void;
   private onSizeWarning?: (message: string) => void;
   private onHighWriteUsage?: (metrics: CollabSessionMetrics) => void;
+
+  private fileUndoManagers = new Map<string, Y.UndoManager>();
+  private readonly legacyFallbackTimestamp = Date.now();
 
   private isDestroyed = false;
   private isSynced = false;
@@ -241,6 +273,7 @@ export class CollabProvider {
     this.onSyncStateChange = options.onSyncStateChange;
     this.onSnapshotReady = options.onSnapshotReady;
     this.onCodeChange = options.onCodeChange;
+    this.onVfsChange = options.onVfsChange;
     this.onRemoteInsert = options.onRemoteInsert;
     this.onError = options.onError;
     this.onSizeWarning = options.onSizeWarning;
@@ -251,6 +284,7 @@ export class CollabProvider {
     this.yHtml = this.ydoc.getText('html');
     this.yCss = this.ydoc.getText('css');
     this.yJs = this.ydoc.getText('js');
+    this.yVfsNodes = this.ydoc.getMap<string>(YJS_VFS_MAP_NAME);
 
     this.metrics = {
       projectId: this.projectId,
@@ -340,6 +374,7 @@ export class CollabProvider {
 
   private emitRemoteDeltaInserts(
     tab: EditorTab,
+    fileId: string,
     event: Y.YTextEvent,
     tr: Y.Transaction
   ): void {
@@ -356,7 +391,7 @@ export class CollabProvider {
       } else if (typeof op.insert === 'string') {
         const len = op.insert.length;
         if (len > 0) {
-          inserts.push({ tab, from: pos, to: pos + len });
+          inserts.push({ tab, fileId, from: pos, to: pos + len });
         }
         pos += len;
       }
@@ -367,15 +402,15 @@ export class CollabProvider {
   }
 
   private handleHtmlObserve = (event: Y.YTextEvent, tr: Y.Transaction): void => {
-    this.emitRemoteDeltaInserts('html', event, tr);
+    this.emitRemoteDeltaInserts('html', CANONICAL_HTML_FILE_ID, event, tr);
   };
 
   private handleCssObserve = (event: Y.YTextEvent, tr: Y.Transaction): void => {
-    this.emitRemoteDeltaInserts('css', event, tr);
+    this.emitRemoteDeltaInserts('css', CANONICAL_CSS_FILE_ID, event, tr);
   };
 
   private handleJsObserve = (event: Y.YTextEvent, tr: Y.Transaction): void => {
-    this.emitRemoteDeltaInserts('js', event, tr);
+    this.emitRemoteDeltaInserts('js', CANONICAL_JS_FILE_ID, event, tr);
   };
 
   public setCanEdit(nextCanEdit: boolean): void {
@@ -479,12 +514,490 @@ export class CollabProvider {
     return this.yHtml;
   }
 
+  public isVfsInitialized(): boolean {
+    return this.yVfsNodes.get(YJS_VFS_INIT_KEY) === '1';
+  }
+
+  public getFileYText(fileId: string): Y.Text {
+    if (fileId === CANONICAL_HTML_FILE_ID) return this.yHtml;
+    if (fileId === CANONICAL_CSS_FILE_ID) return this.yCss;
+    if (fileId === CANONICAL_JS_FILE_ID) return this.yJs;
+    return this.ydoc.getText(getYTextNameForVfsFile(fileId));
+  }
+
+  public getFileUndoManager(fileId: string): Y.UndoManager {
+    if (fileId === CANONICAL_HTML_FILE_ID) return this.undoManagers.html;
+    if (fileId === CANONICAL_CSS_FILE_ID) return this.undoManagers.css;
+    if (fileId === CANONICAL_JS_FILE_ID) return this.undoManagers.js;
+    let manager = this.fileUndoManagers.get(fileId);
+    if (!manager) {
+      manager = new Y.UndoManager(this.getFileYText(fileId), {
+        trackedOrigins: new Set([null, COLLAB_LOCAL_BULK_ORIGIN]),
+        captureTimeout: 400,
+      });
+      this.fileUndoManagers.set(fileId, manager);
+    }
+    return manager;
+  }
+
+  public getVfsNodesSnapshot(): { nodes: Record<string, VfsNode>; isInitialized: boolean } {
+    const isInitialized = this.isVfsInitialized();
+    const nodes: Record<string, VfsNode> = {};
+
+    if (isInitialized) {
+      this.yVfsNodes.forEach((raw, key) => {
+        if (key === YJS_VFS_INIT_KEY) return;
+        const meta = parseVfsNodeMeta(raw);
+        if (!meta) return;
+        nodes[meta.id] = {
+          ...meta,
+          ...(meta.type === 'file' ? { content: this.getFileYText(meta.id).toString() } : {}),
+        };
+      });
+      for (const node of Object.values(nodes)) {
+        if (node.parentId && (!nodes[node.parentId] || nodes[node.parentId].type !== 'folder')) {
+          node.parentId = null;
+        }
+      }
+      return { nodes, isInitialized: true };
+    }
+
+    const ts = this.legacyFallbackTimestamp;
+    nodes[CANONICAL_HTML_FILE_ID] = {
+      id: CANONICAL_HTML_FILE_ID,
+      name: 'index.html',
+      type: 'file',
+      parentId: null,
+      content: this.yHtml.toString(),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    nodes[CANONICAL_CSS_DIR_ID] = {
+      id: CANONICAL_CSS_DIR_ID,
+      name: 'css',
+      type: 'folder',
+      parentId: null,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    nodes[CANONICAL_CSS_FILE_ID] = {
+      id: CANONICAL_CSS_FILE_ID,
+      name: 'style.css',
+      type: 'file',
+      parentId: CANONICAL_CSS_DIR_ID,
+      content: this.yCss.toString(),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    nodes[CANONICAL_JS_DIR_ID] = {
+      id: CANONICAL_JS_DIR_ID,
+      name: 'js',
+      type: 'folder',
+      parentId: null,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    nodes[CANONICAL_JS_FILE_ID] = {
+      id: CANONICAL_JS_FILE_ID,
+      name: 'main.js',
+      type: 'file',
+      parentId: CANONICAL_JS_DIR_ID,
+      content: this.yJs.toString(),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    return { nodes, isInitialized: false };
+  }
+
+  private ensureVfsInitializedInTx(): Record<string, VfsNode> {
+    const snap = this.getVfsNodesSnapshot();
+    if (!snap.isInitialized) {
+      this.yVfsNodes.set(YJS_VFS_INIT_KEY, '1');
+      for (const node of Object.values(snap.nodes)) {
+        this.yVfsNodes.set(node.id, serializeVfsNodeMeta(node));
+      }
+    }
+    return snap.nodes;
+  }
+
   public getCodeSnapshot(): { htmlCode: string; cssCode: string; jsCode: string } {
     return {
       htmlCode: this.yHtml.toString(),
       cssCode: this.yCss.toString(),
       jsCode: this.yJs.toString(),
     };
+  }
+
+  /**
+   * Cập nhật nội dung một tệp VFS bất kỳ qua transaction cục bộ
+   */
+  public setFileCode(fileId: string, nextText: string): void {
+    if (!this.canEdit || this.isDestroyed) return;
+    applyStringDiffToYText(this.getFileYText(fileId), nextText, COLLAB_LOCAL_BULK_ORIGIN);
+  }
+
+  /**
+   * Tạo tệp hoặc thư mục (hỗ trợ đường dẫn lồng nhau) trong CRDT VFS
+   */
+  public createVfsNodeAtPath(
+    parentId: string | null,
+    type: VfsNodeType,
+    rawPath: string
+  ):
+    | { ok: true; id: string; finalName: string; expandedFolderIds: Record<string, boolean> }
+    | { ok: false; error: string } {
+    if (!this.canEdit || this.isDestroyed) {
+      return { ok: false, error: 'Bạn đang ở chế độ chỉ xem.' };
+    }
+
+    let result:
+      | { ok: true; id: string; finalName: string; expandedFolderIds: Record<string, boolean> }
+      | { ok: false; error: string } = { ok: false, error: 'Không thể tạo.' };
+
+    this.ydoc.transact(() => {
+      const baseNodes = this.ensureVfsInitializedInTx();
+      const created = createNodesAtPath(baseNodes, parentId, type, rawPath);
+      if (!created.ok) {
+        result = { ok: false, error: created.error };
+        return;
+      }
+
+      for (const [id, node] of Object.entries(created.nodes)) {
+        if (!baseNodes[id]) {
+          this.yVfsNodes.set(id, serializeVfsNodeMeta(node));
+          if (node.type === 'file' && node.content) {
+            applyStringDiffToYText(
+              this.getFileYText(id),
+              node.content,
+              COLLAB_LOCAL_BULK_ORIGIN
+            );
+          }
+        }
+      }
+
+      result = {
+        ok: true,
+        id: created.targetId,
+        finalName: created.finalName,
+        expandedFolderIds: created.expandedFolderIds,
+      };
+    }, COLLAB_LOCAL_BULK_ORIGIN);
+
+    return result;
+  }
+
+  /**
+   * Nhập một hoặc nhiều tệp từ máy tính vào CRDT VFS (tự tạo thư mục nếu có relativePath)
+   */
+  public importVfsFiles(
+    files: Array<{ name: string; content: string; relativePath?: string }>,
+    targetParentId: string | null
+  ): {
+    ok: boolean;
+    count: number;
+    firstImportedId: string | null;
+    firstImportedHtmlId: string | null;
+    expandedFolderIds: Record<string, boolean>;
+    error?: string;
+  } {
+    if (!this.canEdit || this.isDestroyed) {
+      return {
+        ok: false,
+        count: 0,
+        firstImportedId: null,
+        firstImportedHtmlId: null,
+        expandedFolderIds: {},
+        error: 'Bạn đang ở chế độ chỉ xem.',
+      };
+    }
+    if (!files || files.length === 0) {
+      return {
+        ok: false,
+        count: 0,
+        firstImportedId: null,
+        firstImportedHtmlId: null,
+        expandedFolderIds: {},
+        error: 'Chưa chọn tệp nào.',
+      };
+    }
+
+    const incomingChars = files.reduce((sum, f) => sum + (f.content ? f.content.length : 0), 0);
+    if (incomingChars > 650_000) {
+      return {
+        ok: false,
+        count: 0,
+        firstImportedId: null,
+        firstImportedHtmlId: null,
+        expandedFolderIds: {},
+        error: 'Tổng dung lượng tệp tải lên vượt quá giới hạn đồng bộ (~650 KB) của dự án nhóm.',
+      };
+    }
+
+    let firstImportedId: string | null = null;
+    let firstImportedHtmlId: string | null = null;
+    let expandedFolderIds: Record<string, boolean> = {};
+    let importedCount = 0;
+
+    this.ydoc.transact(() => {
+      let workingNodes = this.ensureVfsInitializedInTx();
+      const touchedIds = new Set<string>();
+
+      for (const item of files) {
+        const pathInput = item.relativePath && item.relativePath.trim() ? item.relativePath : item.name;
+        const res = createNodesAtPath(workingNodes, targetParentId, 'file', pathInput, {
+          contentOverride: item.content,
+          overwriteExistingFile: true,
+        });
+        if (!res.ok) continue;
+
+        for (const [id, node] of Object.entries(res.nodes)) {
+          const prevNode = workingNodes[id];
+          if (!prevNode || prevNode.content !== node.content || prevNode.updatedAt !== node.updatedAt) {
+            touchedIds.add(id);
+          }
+        }
+        workingNodes = res.nodes;
+        expandedFolderIds = { ...expandedFolderIds, ...res.expandedFolderIds };
+        if (!firstImportedId) firstImportedId = res.targetId;
+        const lowerName = res.finalName.toLowerCase();
+        if (!firstImportedHtmlId && (lowerName.endsWith('.html') || lowerName.endsWith('.htm'))) {
+          firstImportedHtmlId = res.targetId;
+        }
+        importedCount += 1;
+      }
+
+      if (importedCount > 0) {
+        for (const id of touchedIds) {
+          const node = workingNodes[id];
+          if (!node) continue;
+          this.yVfsNodes.set(id, serializeVfsNodeMeta(node));
+          if (node.type === 'file') {
+            applyStringDiffToYText(
+              this.getFileYText(id),
+              node.content || '',
+              COLLAB_LOCAL_BULK_ORIGIN
+            );
+          }
+        }
+      }
+    }, COLLAB_LOCAL_BULK_ORIGIN);
+
+    if (importedCount === 0) {
+      return {
+        ok: false,
+        count: 0,
+        firstImportedId: null,
+        firstImportedHtmlId: null,
+        expandedFolderIds: {},
+        error: 'Không thể nhập tệp (tên tệp không hợp lệ hoặc bị trùng thư mục).',
+      };
+    }
+
+    return {
+      ok: true,
+      count: importedCount,
+      firstImportedId,
+      firstImportedHtmlId,
+      expandedFolderIds,
+    };
+  }
+
+  public renameVfsNode(
+    nodeId: string,
+    rawNewName: string
+  ): { ok: boolean; name?: string; error?: string } {
+    if (!this.canEdit || this.isDestroyed) {
+      return { ok: false, error: 'Bạn đang ở chế độ chỉ xem.' };
+    }
+
+    let result: { ok: boolean; name?: string; error?: string } = {
+      ok: false,
+      error: 'Không tìm thấy mục cần đổi tên.',
+    };
+
+    this.ydoc.transact(() => {
+      const baseNodes = this.ensureVfsInitializedInTx();
+      const target = baseNodes[nodeId];
+      if (!target) {
+        result = { ok: false, error: 'Không tìm thấy mục cần đổi tên.' };
+        return;
+      }
+
+      const validation = validateNodeName(baseNodes, rawNewName, target.parentId, nodeId);
+      if (!validation.valid) {
+        result = { ok: false, error: validation.error };
+        return;
+      }
+
+      this.yVfsNodes.set(
+        nodeId,
+        serializeVfsNodeMeta({
+          ...target,
+          name: validation.name,
+          updatedAt: Date.now(),
+        })
+      );
+      result = { ok: true, name: validation.name };
+    }, COLLAB_LOCAL_BULK_ORIGIN);
+
+    return result;
+  }
+
+  public moveVfsNode(
+    nodeId: string,
+    targetParentId: string | null
+  ): { ok: boolean; name?: string; error?: string } {
+    if (!this.canEdit || this.isDestroyed) {
+      return { ok: false, error: 'Bạn đang ở chế độ chỉ xem.' };
+    }
+
+    let result: { ok: boolean; name?: string; error?: string } = {
+      ok: false,
+      error: 'Không tìm thấy mục cần di chuyển.',
+    };
+
+    this.ydoc.transact(() => {
+      const baseNodes = this.ensureVfsInitializedInTx();
+      const target = baseNodes[nodeId];
+      if (!target) {
+        result = { ok: false, error: 'Không tìm thấy mục cần di chuyển.' };
+        return;
+      }
+
+      const normalizedParent = targetParentId || null;
+      if ((target.parentId || null) === normalizedParent) {
+        result = { ok: true, name: target.name };
+        return;
+      }
+      if (target.type === 'folder' && isDescendantOrSelf(baseNodes, nodeId, normalizedParent)) {
+        result = {
+          ok: false,
+          error: 'Không thể di chuyển thư mục vào chính nó hoặc thư mục con.',
+        };
+        return;
+      }
+
+      const validation = validateNodeName(baseNodes, target.name, normalizedParent, nodeId);
+      if (!validation.valid) {
+        result = { ok: false, error: validation.error };
+        return;
+      }
+
+      this.yVfsNodes.set(
+        nodeId,
+        serializeVfsNodeMeta({
+          ...target,
+          parentId: normalizedParent,
+          updatedAt: Date.now(),
+        })
+      );
+      result = { ok: true, name: target.name };
+    }, COLLAB_LOCAL_BULK_ORIGIN);
+
+    return result;
+  }
+
+  public deleteVfsNodes(nodeIds: string[]): { deletedNames: string[]; deletedIds: string[] } {
+    if (!this.canEdit || this.isDestroyed || nodeIds.length === 0) {
+      return { deletedNames: [], deletedIds: [] };
+    }
+
+    const deletedNames: string[] = [];
+    const removedIds = new Set<string>();
+
+    this.ydoc.transact(() => {
+      const baseNodes = this.ensureVfsInitializedInTx();
+      const existingTargets = nodeIds
+        .map((id) => baseNodes[id])
+        .filter((n): n is VfsNode => Boolean(n));
+      if (existingTargets.length === 0) return;
+
+      for (const target of existingTargets) {
+        deletedNames.push(target.name);
+        removedIds.add(target.id);
+        if (target.type === 'folder') {
+          for (const descId of getFolderDescendantIds(baseNodes, target.id)) {
+            removedIds.add(descId);
+          }
+        }
+      }
+
+      for (const id of removedIds) {
+        const node = baseNodes[id];
+        this.yVfsNodes.delete(id);
+        if (node?.type === 'file') {
+          const yText = this.getFileYText(id);
+          if (yText.length > 0) {
+            yText.delete(0, yText.length);
+          }
+        }
+      }
+    }, COLLAB_LOCAL_BULK_ORIGIN);
+
+    for (const id of removedIds) {
+      const manager = this.fileUndoManagers.get(id);
+      if (manager) {
+        manager.destroy();
+        this.fileUndoManagers.delete(id);
+      }
+    }
+
+    return { deletedNames, deletedIds: Array.from(removedIds) };
+  }
+
+  public replaceVfsWorkspaceNodes(nextNodes: Record<string, VfsNode>): void {
+    if (!this.canEdit || this.isDestroyed) return;
+
+    const obsoleteCustomIds: string[] = [];
+
+    this.ydoc.transact(() => {
+      this.yVfsNodes.set(YJS_VFS_INIT_KEY, '1');
+      const existingKeys: string[] = [];
+      this.yVfsNodes.forEach((_val, key) => {
+        if (key !== YJS_VFS_INIT_KEY) existingKeys.push(key);
+      });
+
+      for (const key of existingKeys) {
+        if (!nextNodes[key]) {
+          const meta = parseVfsNodeMeta(this.yVfsNodes.get(key));
+          this.yVfsNodes.delete(key);
+          if (meta?.type === 'file') {
+            const yText = this.getFileYText(key);
+            if (yText.length > 0) yText.delete(0, yText.length);
+            obsoleteCustomIds.push(key);
+          }
+        }
+      }
+
+      if (!nextNodes[CANONICAL_HTML_FILE_ID] && this.yHtml.length > 0) {
+        this.yHtml.delete(0, this.yHtml.length);
+      }
+      if (!nextNodes[CANONICAL_CSS_FILE_ID] && this.yCss.length > 0) {
+        this.yCss.delete(0, this.yCss.length);
+      }
+      if (!nextNodes[CANONICAL_JS_FILE_ID] && this.yJs.length > 0) {
+        this.yJs.delete(0, this.yJs.length);
+      }
+
+      for (const node of Object.values(nextNodes)) {
+        this.yVfsNodes.set(node.id, serializeVfsNodeMeta(node));
+        if (node.type === 'file') {
+          applyStringDiffToYText(
+            this.getFileYText(node.id),
+            node.content || '',
+            COLLAB_LOCAL_BULK_ORIGIN
+          );
+        }
+      }
+    }, COLLAB_LOCAL_BULK_ORIGIN);
+
+    for (const id of obsoleteCustomIds) {
+      const manager = this.fileUndoManagers.get(id);
+      if (manager) {
+        manager.destroy();
+        this.fileUndoManagers.delete(id);
+      }
+    }
   }
 
   /**
@@ -558,6 +1071,12 @@ export class CollabProvider {
   private emitCode(): void {
     if (this.isDestroyed) return;
     this.onCodeChange?.(this.getCodeSnapshot());
+  }
+
+  private emitVfsState(): void {
+    if (this.isDestroyed || !this.onVfsChange) return;
+    const snap = this.getVfsNodesSnapshot();
+    this.onVfsChange(snap.nodes, snap.isInitialized);
   }
 
   private saveOfflineQueueSync(): void {
@@ -767,6 +1286,7 @@ export class CollabProvider {
       // Hiển thị trình soạn thảo NGAY LẬP TỨC từ snapshot mà không chờ tải toàn bộ lịch sử update
       this.hasAppliedInitialSnapshot = true;
       this.emitCode();
+      this.emitVfsState();
       this.onSnapshotReady?.();
 
       if (restoredOffline && this.canEdit) {
@@ -821,9 +1341,53 @@ export class CollabProvider {
 
   private handleAfterTransaction = (tr: Y.Transaction): void => {
     if (this.isDestroyed) return;
-    const changed = tr.changedParentTypes as unknown as Map<unknown, unknown>;
-    if (changed.has(this.yHtml) || changed.has(this.yCss) || changed.has(this.yJs)) {
+    const changed = tr.changedParentTypes as unknown as Map<unknown, unknown[]>;
+    const canonicalChanged =
+      changed.has(this.yHtml) || changed.has(this.yCss) || changed.has(this.yJs);
+    if (canonicalChanged) {
       this.emitCode();
+    }
+
+    let hasAnyTextChange = canonicalChanged;
+    if (!hasAnyTextChange) {
+      for (const key of changed.keys()) {
+        if (key instanceof Y.Text) {
+          hasAnyTextChange = true;
+          break;
+        }
+      }
+    }
+
+    if (changed.has(this.yVfsNodes) || hasAnyTextChange) {
+      this.emitVfsState();
+    }
+
+    if (
+      tr.origin === COLLAB_REMOTE_ORIGIN &&
+      this.hasAppliedInitialSnapshot &&
+      this.onRemoteInsert
+    ) {
+      changed.forEach((events, type) => {
+        if (!(type instanceof Y.Text)) return;
+        if (type === this.yHtml || type === this.yCss || type === this.yJs) return;
+
+        let matchedNode: ReturnType<typeof parseVfsNodeMeta> = null;
+        for (const [key, raw] of this.yVfsNodes.entries()) {
+          if (key === YJS_VFS_INIT_KEY) continue;
+          const meta = parseVfsNodeMeta(raw);
+          if (meta && meta.type === 'file' && this.getFileYText(meta.id) === type) {
+            matchedNode = meta;
+            break;
+          }
+        }
+        if (!matchedNode) return;
+        const tab = getEditorTabForLanguage(getFileLanguageFromName(matchedNode.name));
+        for (const ev of events) {
+          if (ev instanceof Y.YTextEvent) {
+            this.emitRemoteDeltaInserts(tab, matchedNode.id, ev, tr);
+          }
+        }
+      });
     }
   };
 
@@ -1418,6 +1982,10 @@ export class CollabProvider {
     this.undoManagers.html.destroy();
     this.undoManagers.css.destroy();
     this.undoManagers.js.destroy();
+    for (const manager of this.fileUndoManagers.values()) {
+      manager.destroy();
+    }
+    this.fileUndoManagers.clear();
     this.ydoc.destroy();
   }
 }

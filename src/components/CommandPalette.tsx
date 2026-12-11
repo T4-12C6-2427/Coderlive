@@ -23,6 +23,9 @@ import {
   Gauge,
   KeyRound,
   Maximize2,
+  FolderTree,
+  FolderArchive,
+  RotateCcw,
 } from 'lucide-react';
 import { Kbd } from './ui/Kbd';
 import { Project, WorkspacePreset } from '../types';
@@ -49,6 +52,10 @@ export interface CommandPaletteProps {
   expandedPane?: 'code' | 'preview' | null;
   onToggleExpandCode?: () => void;
   onToggleExpandPreview?: () => void;
+  onToggleExplorer?: () => void;
+  isExplorerOpen?: boolean;
+  onExportZip?: () => void;
+  onResetSampleProject?: () => void;
   onToggleActivityBar: () => void;
   isActivityBarVisible: boolean;
   onOpenPersonalize: () => void;
@@ -93,6 +100,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   expandedPane = null,
   onToggleExpandCode,
   onToggleExpandPreview,
+  onToggleExplorer,
+  isExplorerOpen = false,
+  onExportZip,
+  onResetSampleProject,
   onToggleActivityBar,
   isActivityBarVisible,
   onOpenPersonalize,
@@ -193,6 +204,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         disabled: isCodeEmpty,
         disabledReason: isCodeEmpty ? 'Chưa có code' : undefined,
       },
+      ...(onExportZip
+        ? [
+            {
+              id: 'cmd-export-zip',
+              title: 'Xuất dự án (.zip)',
+              category: 'actions' as const,
+              icon: <FolderArchive className="w-4 h-4 text-accent" strokeWidth={1.5} />,
+              action: onExportZip,
+              keywords: ['zip', 'export', 'xuat du an', 'tai ve'],
+            },
+          ]
+        : []),
+      ...(onResetSampleProject
+        ? [
+            {
+              id: 'cmd-reset-sample',
+              title: 'Khôi phục dự án mẫu (index.html, css/style.css, js/main.js)',
+              category: 'actions' as const,
+              icon: <RotateCcw className="w-4 h-4 text-muted" strokeWidth={1.5} />,
+              action: onResetSampleProject,
+              keywords: ['reset', 'sample', 'khoi phuc', 'du an mau'],
+            },
+          ]
+        : []),
       {
         id: 'cmd-clear',
         title: 'Xóa trắng mã nguồn tab hiện tại...',
@@ -219,6 +254,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         action: () => onSetWorkspacePreset('split-vertical'),
         keywords: ['chia doc', 'vertical', 'tren duoi', 'stacked'],
       },
+      ...(onToggleExplorer
+        ? [
+            {
+              id: 'layout-toggle-explorer',
+              title: isExplorerOpen ? 'Ẩn cây thư mục dự án' : 'Hiện cây thư mục dự án',
+              category: 'layout' as const,
+              icon: <FolderTree className="w-4 h-4 text-accent" strokeWidth={1.5} />,
+              shortcut: 'Ctrl+B',
+              action: onToggleExplorer,
+              keywords: ['explorer', 'cay thu muc', 'file', 'tep', 'folder'],
+            },
+          ]
+        : []),
       ...(onToggleExpandCode
         ? [
             {
@@ -375,6 +423,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     expandedPane,
     onToggleExpandCode,
     onToggleExpandPreview,
+    onToggleExplorer,
+    isExplorerOpen,
+    onExportZip,
+    onResetSampleProject,
     onToggleActivityBar,
     isActivityBarVisible,
     onOpenPersonalize,

@@ -54,6 +54,7 @@ interface AuthContextType {
   changeUserPassword: (currentPassword: string, newPassword: string) => Promise<void>;
   logout: () => Promise<void>;
   updateUserProfile: (displayName: string) => Promise<void>;
+  reloadCurrentUser: () => Promise<User | null>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -523,6 +524,24 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   };
 
+  const reloadCurrentUser = async (): Promise<User | null> => {
+    if (!auth || !auth.currentUser) {
+      return null;
+    }
+    await auth.currentUser.reload();
+    await auth.currentUser.getIdToken(true);
+    const refreshed = auth.currentUser;
+    if (!refreshed) return null;
+    const cloned = cloneAuthUser(refreshed);
+    setCurrentUser(cloned);
+    try {
+      await ensureUserDocument(cloned);
+    } catch (err) {
+      console.warn('[Firestore:profile] Lỗi đồng bộ hồ sơ sau khi làm mới xác minh:', err);
+    }
+    return cloned;
+  };
+
   const value: AuthContextType = {
     currentUser,
     loading,
@@ -538,6 +557,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     changeUserPassword,
     logout,
     updateUserProfile,
+    reloadCurrentUser,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

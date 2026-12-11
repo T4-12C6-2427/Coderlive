@@ -55,6 +55,10 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [firebaseErrorDetail, setFirebaseErrorDetail] = useState<{
+    code?: string;
+    message?: string;
+  } | null>(null);
   const [pendingState, setPendingState] = useState<PendingJoinWaitState | null>(null);
   const [alreadyPendingNotice, setAlreadyPendingNotice] = useState(false);
   const [alreadyMemberProject, setAlreadyMemberProject] = useState<CollabProject | null>(null);
@@ -71,6 +75,7 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     setError(null);
+    setFirebaseErrorDetail(null);
     setRejectedMessage(null);
     setApprovedOpening(false);
     setAlreadyPendingNotice(false);
@@ -238,6 +243,7 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
 
     setIsSubmitting(true);
     setError(null);
+    setFirebaseErrorDetail(null);
     setRejectedMessage(null);
     setAlreadyMemberProject(null);
     setAlreadyPendingNotice(false);
@@ -262,6 +268,11 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
     } catch (err: any) {
       setAttemptStatus(getJoinCodeAttemptStatus(currentUser.uid));
       setError(err?.message || 'Không thể kiểm tra mã dự án. Vui lòng thử lại.');
+      const code = typeof err?.code === 'string' ? err.code : undefined;
+      const fbMsg = typeof err?.firebaseMessage === 'string' ? err.firebaseMessage : undefined;
+      if (code || fbMsg) {
+        setFirebaseErrorDetail({ code, message: fbMsg });
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -271,6 +282,7 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
     if (!currentUser || !pendingState) return;
     setIsCancelling(true);
     setError(null);
+    setFirebaseErrorDetail(null);
     try {
       await cancelOwnJoinRequest(pendingState.projectId, currentUser.uid);
       setPendingState(null);
@@ -278,6 +290,11 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
       onShowToast?.('Đã hủy yêu cầu tham gia dự án', 'info');
     } catch (err: any) {
       setError(err?.message || 'Không thể hủy yêu cầu lúc này.');
+      const code = typeof err?.code === 'string' ? err.code : undefined;
+      const fbMsg = typeof err?.firebaseMessage === 'string' ? err.firebaseMessage : undefined;
+      if (code || fbMsg) {
+        setFirebaseErrorDetail({ code, message: fbMsg });
+      }
     } finally {
       setIsCancelling(false);
     }
@@ -380,9 +397,15 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
             {error && (
               <div
                 role="alert"
-                className="p-2.5 rounded-[var(--radius-sm)] bg-danger-soft border border-[var(--color-danger)]/30 text-danger text-xs text-left"
+                className="p-2.5 rounded-[var(--radius-sm)] bg-danger-soft border border-[var(--color-danger)]/30 text-danger text-xs text-left space-y-1"
               >
-                {error}
+                <p>{error}</p>
+                {firebaseErrorDetail && (
+                  <p className="text-[11px] font-mono text-muted break-words">
+                    {firebaseErrorDetail.code ? `[${firebaseErrorDetail.code}] ` : ''}
+                    {firebaseErrorDetail.message || ''}
+                  </p>
+                )}
               </div>
             )}
 
@@ -499,7 +522,15 @@ export const JoinByCodeModal: React.FC<JoinByCodeModalProps> = ({
                 className="p-3 rounded-[var(--radius-sm)] bg-danger-soft border border-[var(--color-danger)]/30 text-danger text-xs flex items-start gap-2"
               >
                 <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" strokeWidth={1.5} />
-                <span>{error}</span>
+                <div className="min-w-0 space-y-1">
+                  <p>{error}</p>
+                  {firebaseErrorDetail && (
+                    <p className="text-[11px] font-mono text-muted break-words">
+                      {firebaseErrorDetail.code ? `[${firebaseErrorDetail.code}] ` : ''}
+                      {firebaseErrorDetail.message || ''}
+                    </p>
+                  )}
+                </div>
               </div>
             )}
 

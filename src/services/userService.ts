@@ -2,11 +2,14 @@ import {
   collection,
   deleteDoc,
   doc,
+  endAt,
   getDoc,
   getDocs,
   limit,
+  orderBy,
   query,
   setDoc,
+  startAt,
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
@@ -16,13 +19,21 @@ import {
   getAccountIdentity,
   getVerifiedPublicEmail,
   isSyntheticUsernameEmail,
+  maskEmail,
   UserLikeForIdentity,
+  USERNAME_EMAIL_DOMAIN,
 } from '../lib/usernameAuth';
-import { PublicUserProfile, UserPrivacySettings, UserSearchResult } from '../types';
+import {
+  PublicUserProfile,
+  SearchVisibility,
+  UserPrivacySettings,
+  UserSearchResult,
+} from '../types';
 
 export const DEFAULT_USER_PRIVACY_SETTINGS: UserPrivacySettings = {
-  allowProfileSearch: false,
-  allowEmailSearch: false,
+  searchVisibility: 'exact',
+  allowProfileSearch: true,
+  allowEmailSearch: true,
   acceptDirectInvites: true,
 };
 
@@ -52,13 +63,69 @@ type EnsureUserInput =
     })
   | string;
 
+export class UserSearchError extends Error {
+  code: string;
+  firebaseMessage: string;
+  indexLink: string | null;
+
+  constructor(message: string, code: string, firebaseMessage: string, indexLink: string | null = null) {
+    super(message);
+    this.name = 'UserSearchError';
+    this.code = code;
+    this.firebaseMessage = firebaseMessage;
+    this.indexLink = indexLink;
+  }
+}
+
+function sanitizeErrorText(input: unknown): string {
+  return String(input ?? '').replace(
+    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g,
+    (matched) => {
+      if (
+        isSyntheticUsernameEmail(matched) ||
+        matched.toLowerCase().endsWith(`@${USERNAME_EMAIL_DOMAIN}`)
+      ) {
+        return '@[tai-khoan]';
+      }
+      return maskEmail(matched) || '[email-da-che]';
+    }
+  );
+}
+
+function extractSearchError(err: any): { code: string; message: string; indexLink: string | null } {
+  const code = typeof err?.code === 'string' && err.code ? err.code : 'unknown';
+  const rawMessage = typeof err?.message === 'string' ? err.message : String(err || '');
+  const urlMatch = rawMessage.match(/https:\/\/console\.firebase\.google\.com\/[^\s"'<>)]+/i);
+  return {
+    code,
+    message: sanitizeErrorText(rawMessage),
+    indexLink: urlMatch ? urlMatch[0] : null,
+  };
+}
+
 // In-memory set to prevent multiple duplicate background retry loops for the same uid
 const activeRetryUids = new Set<string>();
 
 export function normalizeUserPrivacySettings(raw: any): UserPrivacySettings {
+  let searchVisibility: SearchVisibility = 'exact';
+  if (raw?.searchVisibility === 'everyone' || raw?.searchVisibility === 'exact' || raw?.searchVisibility === 'off') {
+    searchVisibility = raw.searchVisibility;
+  } else if (raw?.allowProfileSearch === true) {
+    searchVisibility = 'everyone';
+  } else if (raw?.allowEmailSearch === true) {
+    searchVisibility = 'exact';
+  } else {
+    // Backfill mặc định 'exact' cho tài khoản cũ chưa cấu hình searchVisibility
+    searchVisibility = 'exact';
+  }
+
+  const allowProfileSearch = searchVisibility !== 'off';
+  const allowEmailSearch = searchVisibility !== 'off' && raw?.allowEmailSearch !== false;
+
   return {
-    allowProfileSearch: Boolean(raw?.allowProfileSearch),
-    allowEmailSearch: Boolean(raw?.allowEmailSearch),
+    searchVisibility,
+    allowProfileSearch,
+    allowEmailSearch,
     acceptDirectInvites: raw?.acceptDirectInvites !== false,
   };
 }
@@ -108,6 +175,7 @@ export async function syncPublicDiscoveryProfile(
   options?: {
     usernameOverride?: string;
     previousIndexedEmailHash?: string | null;
+    strictEmailLookup?: boolean;
   }
 ): Promise<string | null> {
   if (!db) return null;
@@ -123,16 +191,25 @@ export async function syncPublicDiscoveryProfile(
     identity.publicEmail
   );
 
-  const effectiveAllowEmailSearch = Boolean(verifiedEmail && privacy.allowEmailSearch);
+  const vis: SearchVisibility = privacy.searchVisibility || 'exact';
+  const effectiveAllowProfileSearch = vis !== 'off';
+  const effectiveAllowEmailSearch = Boolean(
+    verifiedEmail && vis !== 'off' && privacy.allowEmailSearch !== false
+  );
+
   const publicProfilePayload: PublicUserProfile = {
     uid,
     displayName: safeDisplayName,
     displayNameLower: safeDisplayName.toLowerCase(),
     username: resolvedUsername,
     usernameLower: resolvedUsername ? resolvedUsername.toLowerCase() : null,
-    photoURL: typeof userLike.photoURL === 'string' && userLike.photoURL.length <= 1024 ? userLike.photoURL : null,
+    photoURL:
+      typeof userLike.photoURL === 'string' && userLike.photoURL.length <= 1024
+        ? userLike.photoURL
+        : null,
     hasVerifiedEmail: Boolean(verifiedEmail),
-    allowProfileSearch: Boolean(privacy.allowProfileSearch),
+    searchVisibility: vis,
+    allowProfileSearch: effectiveAllowProfileSearch,
     allowEmailSearch: effectiveAllowEmailSearch,
     acceptDirectInvites: privacy.acceptDirectInvites !== false,
     updatedAt: now,
@@ -140,9 +217,10 @@ export async function syncPublicDiscoveryProfile(
 
   await setDoc(doc(db, 'publicProfiles', uid), publicProfilePayload, { merge: true });
 
-  const nextHash = effectiveAllowEmailSearch && verifiedEmail
-    ? await hashEmailForLookup(verifiedEmail)
-    : null;
+  const nextHash =
+    effectiveAllowEmailSearch && verifiedEmail
+      ? await hashEmailForLookup(verifiedEmail)
+      : null;
 
   const prevHash = options?.previousIndexedEmailHash || null;
   if (prevHash && prevHash !== nextHash) {
@@ -150,10 +228,18 @@ export async function syncPublicDiscoveryProfile(
   }
 
   if (nextHash) {
-    await setDoc(doc(db, 'emailLookup', nextHash), {
-      uid,
-      updatedAt: now,
-    });
+    try {
+      await setDoc(doc(db, 'emailLookup', nextHash), {
+        uid,
+        updatedAt: now,
+      });
+    } catch (lookupErr) {
+      if (options?.strictEmailLookup) {
+        throw lookupErr;
+      }
+      console.warn('[Firestore:emailLookup] Chưa thể đồng bộ emailLookup:', lookupErr);
+      return prevHash;
+    }
   } else if (verifiedEmail) {
     const currentHash = await hashEmailForLookup(verifiedEmail);
     if (currentHash) {
@@ -165,9 +251,8 @@ export async function syncPublicDiscoveryProfile(
 }
 
 /**
- * Đảm bảo tài liệu người dùng (profile/defaults) tồn tại trên Firestore.
- * Hàm này có tính bất biến (idempotent), sử dụng setDoc với { merge: true }
- * để không ghi đè dữ liệu có sẵn (như themeSettings hay preferences).
+ * Đảm bảo tài liệu người dùng (profile/defaults) & hồ sơ tìm kiếm `publicProfiles/{uid}` tồn tại trên Firestore.
+ * Tự động backfill `searchVisibility: 'exact'` nếu tài khoản cũ chưa có.
  */
 export async function ensureUserDocument(
   userOrUid: EnsureUserInput,
@@ -247,7 +332,7 @@ export async function ensureUserDocument(
       if (!existingData.username && resolvedUsername) {
         updateData.username = resolvedUsername;
       }
-      if (!existingData.privacy) {
+      if (!existingData.privacy || !existingData.privacy.searchVisibility) {
         updateData.privacy = resolvedPrivacy;
       }
 
@@ -291,17 +376,79 @@ export async function getUserPrivacySettings(uid: string): Promise<UserPrivacySe
   }
 }
 
+export interface DiscoveryBackfillStatus {
+  publicProfileExists: boolean;
+  emailLookupSynced: boolean;
+  searchVisibility: SearchVisibility;
+}
+
+export async function getDiscoveryBackfillStatus(user: User): Promise<DiscoveryBackfillStatus> {
+  if (!db || !user) {
+    return {
+      publicProfileExists: false,
+      emailLookupSynced: false,
+      searchVisibility: 'exact',
+    };
+  }
+  const verifiedEmail = getVerifiedPublicEmail(user);
+  let publicProfileExists = false;
+  let searchVisibility: SearchVisibility = 'exact';
+  let emailLookupSynced = false;
+
+  try {
+    const pubSnap = await getDoc(doc(db, 'publicProfiles', user.uid));
+    if (pubSnap.exists()) {
+      publicProfileExists = true;
+      const normalized = normalizeUserPrivacySettings(pubSnap.data());
+      searchVisibility = normalized.searchVisibility;
+    }
+  } catch {
+    publicProfileExists = false;
+  }
+
+  if (verifiedEmail && searchVisibility !== 'off') {
+    const hash = await hashEmailForLookup(verifiedEmail);
+    if (hash) {
+      try {
+        const lookupSnap = await getDoc(doc(db, 'emailLookup', hash));
+        emailLookupSynced = lookupSnap.exists() && lookupSnap.data()?.uid === user.uid;
+      } catch {
+        emailLookupSynced = false;
+      }
+    }
+  }
+
+  return {
+    publicProfileExists,
+    emailLookupSynced,
+    searchVisibility,
+  };
+}
+
 export async function updateUserPrivacySettings(
   user: User,
-  nextSettings: UserPrivacySettings
+  nextSettings: Partial<UserPrivacySettings> & { searchVisibility?: SearchVisibility }
 ): Promise<UserPrivacySettings> {
   if (!db) throw new Error('Firestore chưa được khởi tạo hoặc không khả dụng.');
 
   const verifiedEmail = getVerifiedPublicEmail(user);
+  const current = await getUserPrivacySettings(user.uid);
+  const mergedVis: SearchVisibility =
+    nextSettings.searchVisibility ||
+    (nextSettings.allowProfileSearch === false && nextSettings.allowEmailSearch === false
+      ? 'off'
+      : nextSettings.allowProfileSearch === true
+      ? 'everyone'
+      : current.searchVisibility || 'exact');
+
   const sanitized: UserPrivacySettings = {
-    allowProfileSearch: Boolean(nextSettings.allowProfileSearch),
-    allowEmailSearch: Boolean(verifiedEmail && nextSettings.allowEmailSearch),
-    acceptDirectInvites: nextSettings.acceptDirectInvites !== false,
+    searchVisibility: mergedVis,
+    allowProfileSearch: mergedVis !== 'off',
+    allowEmailSearch: Boolean(verifiedEmail && mergedVis !== 'off' && nextSettings.allowEmailSearch !== false),
+    acceptDirectInvites:
+      nextSettings.acceptDirectInvites !== undefined
+        ? Boolean(nextSettings.acceptDirectInvites)
+        : current.acceptDirectInvites,
   };
 
   const userDocRef = doc(db, 'users', user.uid);
@@ -318,6 +465,7 @@ export async function updateUserPrivacySettings(
     const nextHash = await syncPublicDiscoveryProfile(user, sanitized, {
       usernameOverride: usernameFromDoc,
       previousIndexedEmailHash: prevHash,
+      strictEmailLookup: true,
     });
 
     await setDoc(
@@ -358,16 +506,19 @@ function normalizePublicProfileToSearchResult(
 
 /**
  * Tìm kiếm người dùng hiện có để mời vào dự án nhóm:
- * - Nếu nhập đúng định dạng email (không chứa dấu @ ở đầu như @username): tra cứu chính xác O(1) qua `emailLookup/{sha256}`.
- *   Tuyệt đối bỏ qua email ảo `@users.coderlive.app` và không bao giờ liệt kê toàn bộ danh sách email.
- * - Nếu nhập `@username` hoặc tên hiển thị: tìm kiếm prefix trong `publicProfiles` có `allowProfileSearch == true`.
+ * - Email chính xác -> O(1) qua `emailLookup/{sha256}` + `publicProfiles/{uid}` (không bao giờ liệt kê danh sách email).
+ * - `@username` hoặc tiền tố username -> `publicProfiles` với `searchVisibility in ['everyone', 'exact']` + `orderBy('usernameLower')` + `startAt` + `endAt`.
+ * - Tên hiển thị -> CHỈ tìm với `searchVisibility == 'everyone'` + `orderBy('displayNameLower')` + `startAt` + `endAt`.
+ * Không bao giờ nuốt lỗi `permission-denied` hoặc `failed-precondition`.
  */
 export async function searchUsersForInvite(
   rawQuery: string,
-  currentUid: string
+  currentUid: string,
+  options?: { includeSelf?: boolean }
 ): Promise<UserSearchResult[]> {
   if (!db) throw new Error('Firestore chưa sẵn sàng.');
 
+  const includeSelf = Boolean(options?.includeSelf);
   const trimmed = rawQuery.trim();
   if (trimmed.length < 2) return [];
 
@@ -384,17 +535,31 @@ export async function searchUsersForInvite(
       const lookupSnap = await getDoc(doc(db, 'emailLookup', emailHash));
       if (!lookupSnap.exists()) return [];
       const targetUid = String(lookupSnap.data()?.uid || '');
-      if (!targetUid || targetUid === currentUid) return [];
+      if (!targetUid || (!includeSelf && targetUid === currentUid)) return [];
 
       const profileSnap = await getDoc(doc(db, 'publicProfiles', targetUid));
       if (!profileSnap.exists()) return [];
       const pData = profileSnap.data();
-      if (!pData.allowEmailSearch || !pData.hasVerifiedEmail) return [];
+      const vis = normalizeUserPrivacySettings(pData).searchVisibility;
+      if (vis === 'off' || !pData.hasVerifiedEmail || !pData.allowEmailSearch) return [];
 
       return [normalizePublicProfileToSearchResult(profileSnap.id, pData, 'email')];
     } catch (error: any) {
-      if (error?.code === 'permission-denied') return [];
-      handleFirestoreError(error, OperationType.GET, `emailLookup/${emailHash}`);
+      const info = extractSearchError(error);
+      if (info.code === 'permission-denied') {
+        throw new UserSearchError(
+          'Không có quyền tra cứu email trên Firestore. Vui lòng cập nhật Firestore Rules.',
+          info.code,
+          info.message,
+          info.indexLink
+        );
+      }
+      throw new UserSearchError(
+        'Không thể tra cứu email lúc này. Vui lòng thử lại.',
+        info.code,
+        info.message,
+        info.indexLink
+      );
     }
   }
 
@@ -404,68 +569,68 @@ export async function searchUsersForInvite(
 
   const resultsMap = new Map<string, UserSearchResult>();
 
-  const runIndexedQueries = async () => {
+  try {
     const qUsername = query(
-      collection(db!, 'publicProfiles'),
-      where('allowProfileSearch', '==', true),
-      where('usernameLower', '>=', qLower),
-      where('usernameLower', '<=', qLower + '\uf8ff'),
+      collection(db, 'publicProfiles'),
+      where('searchVisibility', 'in', ['everyone', 'exact']),
+      orderBy('usernameLower'),
+      startAt(qLower),
+      endAt(qLower + '\uf8ff'),
       limit(12)
     );
     const snapUsername = await getDocs(qUsername);
     snapUsername.forEach((d) => {
       const data = d.data();
-      if (d.id !== currentUid && data.allowProfileSearch === true) {
+      if ((includeSelf || d.id !== currentUid) && data.searchVisibility !== 'off') {
         resultsMap.set(d.id, normalizePublicProfileToSearchResult(d.id, data, 'username'));
       }
     });
 
     if (!hadAtPrefix) {
       const qName = query(
-        collection(db!, 'publicProfiles'),
-        where('allowProfileSearch', '==', true),
-        where('displayNameLower', '>=', qLower),
-        where('displayNameLower', '<=', qLower + '\uf8ff'),
+        collection(db, 'publicProfiles'),
+        where('searchVisibility', '==', 'everyone'),
+        orderBy('displayNameLower'),
+        startAt(qLower),
+        endAt(qLower + '\uf8ff'),
         limit(12)
       );
       const snapName = await getDocs(qName);
       snapName.forEach((d) => {
         const data = d.data();
-        if (d.id !== currentUid && data.allowProfileSearch === true && !resultsMap.has(d.id)) {
+        if (
+          (includeSelf || d.id !== currentUid) &&
+          data.searchVisibility === 'everyone' &&
+          !resultsMap.has(d.id)
+        ) {
           resultsMap.set(d.id, normalizePublicProfileToSearchResult(d.id, data, 'name'));
         }
       });
     }
-  };
-
-  try {
-    await runIndexedQueries();
   } catch (error: any) {
-    if (error?.code === 'failed-precondition') {
-      console.warn(
-        '[Firestore:publicProfiles] Thiếu composite index cho tìm kiếm prefix, đang dùng chế độ lọc an toàn trên client.',
-        error.message
+    const info = extractSearchError(error);
+    if (info.code === 'failed-precondition') {
+      throw new UserSearchError(
+        'Thiếu Firestore Composite Index cho truy vấn tìm kiếm người dùng.',
+        info.code,
+        info.message,
+        info.indexLink
       );
-      const fallbackQ = query(
-        collection(db, 'publicProfiles'),
-        where('allowProfileSearch', '==', true),
-        limit(50)
-      );
-      const fallbackSnap = await getDocs(fallbackQ);
-      fallbackSnap.forEach((d) => {
-        if (d.id === currentUid) return;
-        const data = d.data();
-        const usernameLower = typeof data.usernameLower === 'string' ? data.usernameLower : '';
-        const nameLower = typeof data.displayNameLower === 'string' ? data.displayNameLower : '';
-        if (usernameLower.startsWith(qLower) || usernameLower.includes(qLower)) {
-          resultsMap.set(d.id, normalizePublicProfileToSearchResult(d.id, data, 'username'));
-        } else if (!hadAtPrefix && (nameLower.startsWith(qLower) || nameLower.includes(qLower))) {
-          resultsMap.set(d.id, normalizePublicProfileToSearchResult(d.id, data, 'name'));
-        }
-      });
-    } else {
-      handleFirestoreError(error, OperationType.LIST, 'publicProfiles');
     }
+    if (info.code === 'permission-denied') {
+      throw new UserSearchError(
+        'Bị từ chối quyền tìm kiếm hồ sơ trên Firestore (permission-denied).',
+        info.code,
+        info.message,
+        info.indexLink
+      );
+    }
+    throw new UserSearchError(
+      'Không thể tìm kiếm người dùng lúc này. Vui lòng thử lại.',
+      info.code,
+      info.message,
+      info.indexLink
+    );
   }
 
   return Array.from(resultsMap.values())
@@ -500,11 +665,11 @@ export function retryEnsureUserDocumentInBackground(
 ): void {
   const uid = user.uid;
   if (activeRetryUids.has(uid)) {
-    return; // Đang có tác vụ thử lại cho tài khoản này
+    return;
   }
 
   activeRetryUids.add(uid);
-  const delays = [1000, 2000, 4000]; // 1s, 2s, 4s
+  const delays = [1000, 2000, 4000];
   let attempt = 0;
 
   const attemptRetry = async () => {
@@ -521,7 +686,10 @@ export function retryEnsureUserDocumentInBackground(
         setTimeout(attemptRetry, delays[attempt]);
       } else {
         activeRetryUids.delete(uid);
-        console.error(`[Firestore:profile] Đã thử lại 3 lần nhưng chưa đồng bộ được cho ${uid}. Sẽ tự động thử lại khi đăng nhập tiếp theo.`, err);
+        console.error(
+          `[Firestore:profile] Đã thử lại 3 lần nhưng chưa đồng bộ được cho ${uid}. Sẽ tự động thử lại khi đăng nhập tiếp theo.`,
+          err
+        );
         if (onFinalFailure) onFinalFailure(err);
       }
     }

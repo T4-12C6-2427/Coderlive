@@ -1,5 +1,71 @@
 import * as Y from 'yjs';
 import { diffLines } from 'diff';
+import { VfsNode, VfsNodeType } from '../types';
+
+export const YJS_VFS_MAP_NAME = 'vfsNodes';
+export const YJS_VFS_INIT_KEY = '__vfs_initialized__';
+export const CANONICAL_HTML_FILE_ID = 'file_index_html';
+export const CANONICAL_CSS_FILE_ID = 'file_style_css';
+export const CANONICAL_JS_FILE_ID = 'file_main_js';
+export const CANONICAL_CSS_DIR_ID = 'dir_css';
+export const CANONICAL_JS_DIR_ID = 'dir_js';
+
+export interface SerializedVfsNodeMeta {
+  id: string;
+  name: string;
+  type: VfsNodeType;
+  parentId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export function getYTextNameForVfsFile(fileId: string): string {
+  if (fileId === CANONICAL_HTML_FILE_ID) return 'html';
+  if (fileId === CANONICAL_CSS_FILE_ID) return 'css';
+  if (fileId === CANONICAL_JS_FILE_ID) return 'js';
+  return `vfs_${fileId}`;
+}
+
+export function getFileIdForYTextName(textName: string): string | null {
+  if (textName === 'html') return CANONICAL_HTML_FILE_ID;
+  if (textName === 'css') return CANONICAL_CSS_FILE_ID;
+  if (textName === 'js') return CANONICAL_JS_FILE_ID;
+  if (textName.startsWith('vfs_') && textName.length > 4) {
+    return textName.slice(4);
+  }
+  return null;
+}
+
+export function serializeVfsNodeMeta(node: Omit<VfsNode, 'content'>): string {
+  const payload: SerializedVfsNodeMeta = {
+    id: node.id,
+    name: node.name,
+    type: node.type,
+    parentId: node.parentId ?? null,
+    createdAt: typeof node.createdAt === 'number' ? node.createdAt : Date.now(),
+    updatedAt: typeof node.updatedAt === 'number' ? node.updatedAt : Date.now(),
+  };
+  return JSON.stringify(payload);
+}
+
+export function parseVfsNodeMeta(raw: unknown): Omit<VfsNode, 'content'> | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<SerializedVfsNodeMeta>;
+    if (!parsed || !parsed.id || !parsed.name) return null;
+    if (parsed.type !== 'file' && parsed.type !== 'folder') return null;
+    return {
+      id: String(parsed.id),
+      name: String(parsed.name),
+      type: parsed.type,
+      parentId: parsed.parentId ? String(parsed.parentId) : null,
+      createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Chuyển đổi Uint8Array sang chuỗi Base64 an toàn cho trình duyệt và kích thước lớn
@@ -28,22 +94,35 @@ export function base64ToUint8Array(base64: string): Uint8Array {
 }
 
 /**
- * Tạo một Y.Doc mới với ba Y.Text chuẩn ("html", "css", "js")
- * và mã hóa toàn bộ trạng thái ban đầu thành Base64.
+ * Tạo một Y.Doc mới với ba Y.Text chuẩn ("html", "css", "js") và cây VFS tùy chọn
+ * rồi mã hóa toàn bộ trạng thái ban đầu thành Base64.
  */
 export function encodeInitialCollabState(code: {
   htmlCode: string;
   cssCode: string;
   jsCode: string;
+  vfsNodes?: Record<string, VfsNode>;
 }): string {
   const doc = new Y.Doc();
   doc.transact(() => {
     const yHtml = doc.getText('html');
     const yCss = doc.getText('css');
     const yJs = doc.getText('js');
-    if (code.htmlCode) yHtml.insert(0, code.htmlCode);
-    if (code.cssCode) yCss.insert(0, code.cssCode);
-    if (code.jsCode) yJs.insert(0, code.jsCode);
+
+    if (code.vfsNodes && Object.keys(code.vfsNodes).length > 0) {
+      const yVfsNodes = doc.getMap<string>(YJS_VFS_MAP_NAME);
+      yVfsNodes.set(YJS_VFS_INIT_KEY, '1');
+      for (const node of Object.values(code.vfsNodes)) {
+        yVfsNodes.set(node.id, serializeVfsNodeMeta(node));
+        if (node.type === 'file' && node.content) {
+          doc.getText(getYTextNameForVfsFile(node.id)).insert(0, node.content);
+        }
+      }
+    } else {
+      if (code.htmlCode) yHtml.insert(0, code.htmlCode);
+      if (code.cssCode) yCss.insert(0, code.cssCode);
+      if (code.jsCode) yJs.insert(0, code.jsCode);
+    }
   });
   const encoded = Y.encodeStateAsUpdate(doc);
   doc.destroy();
