@@ -79,6 +79,7 @@ import {
 } from '../lib/background/imageStorage';
 import { EffectThumbnail } from './background/EffectThumbnail';
 import { PatternThumbnail } from './background/PatternThumbnail';
+import { ReplayHistorySettingsCard } from './ReplayHistorySettingsCard';
 
 export interface PersonalizationDrawerProps {
   isOpen: boolean;
@@ -2414,6 +2415,9 @@ export const PersonalizationDrawer: React.FC<PersonalizationDrawerProps> = ({
                     </div>
                   );
                 })()}
+
+                {/* Cài đặt ghi lại quá trình gõ code */}
+                <ReplayHistorySettingsCard />
               </div>
             )}
 
@@ -2474,6 +2478,9 @@ export const PersonalizationDrawer: React.FC<PersonalizationDrawerProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Cài đặt ghi lại quá trình gõ code */}
+                <ReplayHistorySettingsCard />
               </div>
             )}
           </div>

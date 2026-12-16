@@ -28,13 +28,35 @@ import {
   getFileLanguageFromName,
   getFolderDescendantIds,
   getNodePath,
+  hasExplicitFileExtension,
   isDescendantOrSelf,
   listAllFolders,
   validateNodeName,
+  validateNodeNameSegment,
   validateNodePathInput,
 } from '../lib/vfsUtils';
 import { Modal } from './ui/Modal';
 import { ConfirmModal } from './ConfirmModal';
+
+const FILE_EXTENSION_OPTIONS: Array<{ ext: string; label: string }> = [
+  { ext: '.html', label: 'Trang HTML' },
+  { ext: '.css', label: 'Bảng kiểu CSS' },
+  { ext: '.js', label: 'JavaScript' },
+  { ext: '.json', label: 'Dữ liệu JSON' },
+  { ext: '.svg', label: 'Hình ảnh SVG' },
+  { ext: '.md', label: 'Markdown' },
+  { ext: '.txt', label: 'Văn bản' },
+];
+
+interface PendingExtensionPromptState {
+  parentId: string | null;
+  folderPrefix: string;
+  baseName: string;
+  selectedExt: string;
+  customExt: string;
+  isCustomMode: boolean;
+  error: string | null;
+}
 
 export interface ImportedVfsFileItem {
   name: string;
@@ -150,8 +172,12 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   const [dragOverFolderId, setDragOverFolderId] = useState<string | 'root' | null>(null);
   const [isExternalFileDragOver, setIsExternalFileDragOver] = useState(false);
 
+  const [pendingExtensionPrompt, setPendingExtensionPrompt] =
+    useState<PendingExtensionPromptState | null>(null);
+
   const createInputRef = useRef<HTMLInputElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const customExtInputRef = useRef<HTMLInputElement>(null);
   const fileUploadInputRef = useRef<HTMLInputElement>(null);
   const importTargetParentIdRef = useRef<string | null>(null);
 
@@ -237,15 +263,106 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     setCreateError(null);
   };
 
+  useEffect(() => {
+    if (pendingExtensionPrompt?.isCustomMode) {
+      const timer = setTimeout(() => {
+        customExtInputRef.current?.focus();
+      }, 25);
+      return () => clearTimeout(timer);
+    }
+  }, [pendingExtensionPrompt?.isCustomMode]);
+
   const commitCreate = () => {
     if (!creatingState) return;
+    const rawTrimmed = createValue.trim();
+
+    if (creatingState.type === 'file') {
+      const normalizedRaw = rawTrimmed.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      if (!normalizedRaw) {
+        setCreateError('Tên không được để trống.');
+        createInputRef.current?.focus();
+        return;
+      }
+
+      const rawSegments = normalizedRaw.split('/').map((s) => s.trim());
+      if (rawSegments.some((s) => !s)) {
+        setCreateError('Đường dẫn không hợp lệ (chứa dấu // liên tiếp).');
+        createInputRef.current?.focus();
+        return;
+      }
+
+      const segments: string[] = [];
+      for (const part of rawSegments) {
+        const check = validateNodeNameSegment(part);
+        if (!check.valid) {
+          setCreateError(check.error || 'Tên không hợp lệ.');
+          createInputRef.current?.focus();
+          return;
+        }
+        segments.push(check.name);
+      }
+
+      let cursorParentId: string | null = creatingState.parentId ?? null;
+      for (let i = 0; i < segments.length - 1; i++) {
+        const segLower = segments[i].toLowerCase();
+        const existingParent =
+          cursorParentId === '__pending__'
+            ? null
+            : Object.values(nodes).find(
+                (n) => (n.parentId ?? null) === cursorParentId && n.name.toLowerCase() === segLower
+              );
+        if (existingParent && existingParent.type !== 'folder') {
+          setCreateError(`"${segments[i]}" là tệp, không thể chứa mục con.`);
+          createInputRef.current?.focus();
+          return;
+        }
+        cursorParentId = existingParent ? existingParent.id : '__pending__';
+      }
+
+      const lastSegment = segments[segments.length - 1];
+      if (!hasExplicitFileExtension(lastSegment)) {
+        const strippedBase = lastSegment.replace(/\.+$/, '') || lastSegment;
+        const folderPrefix = segments.slice(0, -1).join('/');
+        const immediateParentName = (
+          segments.length > 1
+            ? segments[segments.length - 2]
+            : creatingState.parentId && nodes[creatingState.parentId]
+            ? nodes[creatingState.parentId].name
+            : ''
+        ).toLowerCase();
+
+        let defaultExt = '.html';
+        if (immediateParentName.includes('css') || immediateParentName.includes('style')) {
+          defaultExt = '.css';
+        } else if (immediateParentName === 'js' || immediateParentName.includes('script')) {
+          defaultExt = '.js';
+        } else if (immediateParentName.includes('json') || immediateParentName.includes('data')) {
+          defaultExt = '.json';
+        }
+
+        setPendingExtensionPrompt({
+          parentId: creatingState.parentId,
+          folderPrefix,
+          baseName: strippedBase,
+          selectedExt: defaultExt,
+          customExt: '',
+          isCustomMode: false,
+          error: null,
+        });
+        setCreatingState(null);
+        setCreateValue('');
+        setCreateError(null);
+        return;
+      }
+    }
+
     const validation = validateNodePathInput(nodes, createValue, creatingState.parentId);
     if (!validation.valid) {
       setCreateError(validation.error || 'Tên không hợp lệ.');
       createInputRef.current?.focus();
       return;
     }
-    const res = onCreateNode(creatingState.parentId, creatingState.type, createValue.trim());
+    const res = onCreateNode(creatingState.parentId, creatingState.type, rawTrimmed);
     if (!res.ok) {
       setCreateError(res.error || 'Không thể tạo.');
       createInputRef.current?.focus();
@@ -254,6 +371,47 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     setCreatingState(null);
     setCreateValue('');
     setCreateError(null);
+  };
+
+  const buildCandidateFileName = (prompt: PendingExtensionPromptState, keepWithoutExt = false): string | null => {
+    if (keepWithoutExt) return prompt.baseName;
+    const chosen = prompt.isCustomMode ? prompt.customExt : prompt.selectedExt;
+    const cleanExt = chosen.trim().replace(/^\.+/, '');
+    if (!cleanExt) return null;
+    return `${prompt.baseName}.${cleanExt}`;
+  };
+
+  const confirmExtensionPrompt = (keepWithoutExt = false) => {
+    if (!pendingExtensionPrompt) return;
+    const finalLastName = buildCandidateFileName(pendingExtensionPrompt, keepWithoutExt);
+    if (!finalLastName) {
+      setPendingExtensionPrompt((prev) =>
+        prev ? { ...prev, error: 'Vui lòng chọn hoặc nhập phần mở rộng hợp lệ (ví dụ: .html, .css).' } : null
+      );
+      return;
+    }
+
+    const fullPath = pendingExtensionPrompt.folderPrefix
+      ? `${pendingExtensionPrompt.folderPrefix}/${finalLastName}`
+      : finalLastName;
+
+    const validation = validateNodePathInput(nodes, fullPath, pendingExtensionPrompt.parentId);
+    if (!validation.valid) {
+      setPendingExtensionPrompt((prev) =>
+        prev ? { ...prev, error: validation.error || 'Tên tệp không hợp lệ.' } : null
+      );
+      return;
+    }
+
+    const res = onCreateNode(pendingExtensionPrompt.parentId, 'file', fullPath);
+    if (!res.ok) {
+      setPendingExtensionPrompt((prev) =>
+        prev ? { ...prev, error: res.error || 'Không thể tạo tệp.' } : null
+      );
+      return;
+    }
+
+    setPendingExtensionPrompt(null);
   };
 
   const startRename = (node: VfsNode) => {
@@ -1237,6 +1395,160 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         }}
         onCancel={() => setPendingBatchDelete(null)}
       />
+      {/* Prompt Extension Modal when creating a file without extension */}
+      <Modal
+        isOpen={Boolean(pendingExtensionPrompt)}
+        onClose={() => setPendingExtensionPrompt(null)}
+        title="Chọn đuôi tệp mới"
+        description={
+          pendingExtensionPrompt
+            ? `Tên tệp "${pendingExtensionPrompt.baseName}" chưa có phần mở rộng. Bạn muốn tạo tệp với đuôi nào?`
+            : undefined
+        }
+        maxWidth="sm"
+        footer={
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => confirmExtensionPrompt(true)}
+              className="px-3 py-1.5 rounded-[var(--radius-sm)] border border-default bg-panel text-xs font-medium text-secondary hover:text-primary hover:bg-elevated cursor-pointer transition-colors"
+            >
+              Giữ không đuôi
+            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingExtensionPrompt(null)}
+                className="px-3.5 py-1.5 rounded-[var(--radius-sm)] border border-default bg-panel text-xs font-medium text-secondary hover:text-primary cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                onClick={() => confirmExtensionPrompt(false)}
+                className="px-3.5 py-1.5 rounded-[var(--radius-sm)] bg-accent text-accent-on text-xs font-semibold hover:bg-[var(--accent-hover)] cursor-pointer"
+              >
+                Tạo tệp
+              </button>
+            </div>
+          </div>
+        }
+      >
+        {pendingExtensionPrompt && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-1.5">
+              {FILE_EXTENSION_OPTIONS.map((opt) => {
+                const isSelected =
+                  !pendingExtensionPrompt.isCustomMode &&
+                  pendingExtensionPrompt.selectedExt === opt.ext;
+                return (
+                  <button
+                    key={opt.ext}
+                    type="button"
+                    onClick={() =>
+                      setPendingExtensionPrompt((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              selectedExt: opt.ext,
+                              isCustomMode: false,
+                              error: null,
+                            }
+                          : null
+                      )
+                    }
+                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--radius-sm)] border text-left transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-accent-soft border-[var(--accent-base)] text-accent'
+                        : 'bg-panel border-subtle text-primary hover:bg-elevated hover:border-default'
+                    }`}
+                  >
+                    <span className="font-mono text-xs font-semibold">{opt.ext}</span>
+                    <span className="text-[11px] text-secondary truncate">{opt.label}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() =>
+                  setPendingExtensionPrompt((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          isCustomMode: true,
+                          error: null,
+                        }
+                      : null
+                  )
+                }
+                className={`flex items-center justify-between gap-2 px-3 py-2 rounded-[var(--radius-sm)] border text-left transition-colors cursor-pointer ${
+                  pendingExtensionPrompt.isCustomMode
+                    ? 'bg-accent-soft border-[var(--accent-base)] text-accent'
+                    : 'bg-panel border-subtle text-primary hover:bg-elevated hover:border-default'
+                }`}
+              >
+                <span className="text-xs font-semibold">Tùy chỉnh...</span>
+                <span className="text-[11px] text-secondary truncate">Khác</span>
+              </button>
+            </div>
+
+            {pendingExtensionPrompt.isCustomMode && (
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-secondary">
+                  Nhập phần mở rộng tùy chỉnh (ví dụ: .scss, .ts, .xml)
+                </label>
+                <input
+                  ref={customExtInputRef}
+                  type="text"
+                  value={pendingExtensionPrompt.customExt}
+                  onChange={(e) =>
+                    setPendingExtensionPrompt((prev) =>
+                      prev ? { ...prev, customExt: e.target.value, error: null } : null
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      confirmExtensionPrompt(false);
+                    }
+                  }}
+                  placeholder=".xml hoặc scss"
+                  className="w-full px-3 py-1.5 rounded-[var(--radius-sm)] bg-input border border-default focus:border-[var(--accent-base)] text-xs font-mono text-primary outline-none"
+                />
+              </div>
+            )}
+
+            <div className="px-3 py-2 rounded-[var(--radius-sm)] bg-panel border border-subtle flex items-center justify-between gap-2">
+              <span className="text-[11px] text-muted flex-shrink-0">Tên tệp sẽ tạo:</span>
+              <span className="text-xs font-mono font-semibold text-primary truncate">
+                {(() => {
+                  const previewLast =
+                    buildCandidateFileName(pendingExtensionPrompt, false) ||
+                    pendingExtensionPrompt.baseName;
+                  const parentBase =
+                    pendingExtensionPrompt.parentId && nodes[pendingExtensionPrompt.parentId]
+                      ? getNodePath(nodes, pendingExtensionPrompt.parentId)
+                      : '';
+                  const combined = [
+                    parentBase,
+                    pendingExtensionPrompt.folderPrefix,
+                    previewLast,
+                  ]
+                    .filter(Boolean)
+                    .join('/');
+                  return combined;
+                })()}
+              </span>
+            </div>
+
+            {pendingExtensionPrompt.error && (
+              <p className="px-3 py-2 rounded-[var(--radius-sm)] bg-danger-soft border border-[var(--color-danger)]/40 text-xs text-danger">
+                {pendingExtensionPrompt.error}
+              </p>
+            )}
+          </div>
+        )}
+      </Modal>
     </aside>
   );
 };

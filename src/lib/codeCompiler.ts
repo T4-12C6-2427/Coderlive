@@ -1,4 +1,9 @@
 import { EditorTab } from '../types';
+import {
+  buildInspectablePreviewDocument,
+  getInspectorThemeColors,
+  InspectorThemeColors,
+} from './domInspectorRuntime';
 
 export interface SourceRange {
   kind: 'runtime' | 'wrapper' | 'html' | 'css' | 'js';
@@ -19,6 +24,7 @@ export interface PreviewSourceMap {
 export interface CompiledPreviewResult {
   srcDoc: string;
   sourceMap: PreviewSourceMap;
+  domNonce?: string;
 }
 
 export interface MappedLocation {
@@ -70,7 +76,7 @@ export function buildRuntimeCaptureScript(
   const tokenLiteral = JSON.stringify(channelToken);
   const currentPathLiteral = JSON.stringify(options?.currentHtmlPath || '');
   const enableNavLiteral = options?.enableNavigation ? 'true' : 'false';
-  return `<script data-coderlive-runtime="1">
+  return `<script data-coderlive-runtime="1" data-cl-skip="1">
 (function() {
   var CHANNEL_TOKEN = ${tokenLiteral};
   var CURRENT_HTML_PATH = ${currentPathLiteral};
@@ -284,69 +290,6 @@ export function buildRuntimeCaptureScript(
 </script>`;
 }
 
-interface BuildSegment {
-  kind: SourceRange['kind'];
-  text: string;
-  origStartLine: number;
-  firstLineColOffset: number;
-}
-
-function finalizeSegments(
-  segments: BuildSegment[],
-  htmlLineCount: number,
-  cssLineCount: number,
-  jsLineCount: number
-): CompiledPreviewResult {
-  let srcDoc = '';
-  const ranges: SourceRange[] = [];
-  let curLine = 1;
-  let curColOffset = 0;
-
-  for (const seg of segments) {
-    if (!seg.text) continue;
-    const startLine = curLine;
-    const firstColOffset = curColOffset;
-
-    let newlines = 0;
-    let lastNewlineIdx = -1;
-    for (let i = 0; i < seg.text.length; i++) {
-      if (seg.text.charCodeAt(i) === 10) {
-        newlines++;
-        lastNewlineIdx = i;
-      }
-    }
-
-    const endLine = startLine + newlines;
-    if (seg.kind === 'html' || seg.kind === 'css' || seg.kind === 'js' || seg.kind === 'runtime') {
-      ranges.push({
-        kind: seg.kind,
-        docStartLine: startLine,
-        docEndLine: endLine,
-        origStartLine: seg.origStartLine,
-        firstLineColOffset: seg.firstLineColOffset || firstColOffset,
-      });
-    }
-
-    srcDoc += seg.text;
-    curLine = endLine;
-    if (newlines > 0) {
-      curColOffset = seg.text.length - lastNewlineIdx - 1;
-    } else {
-      curColOffset += seg.text.length;
-    }
-  }
-
-  return {
-    srcDoc,
-    sourceMap: {
-      ranges,
-      totalLines: curLine,
-      htmlLineCount,
-      cssLineCount,
-      jsLineCount,
-    },
-  };
-}
 
 /**
  * Biên dịch mã nguồn HTML/CSS/JS cho sandbox preview iframe kèm bản đồ dòng chính xác
@@ -356,7 +299,8 @@ export function compilePreviewDocument(
   htmlCode: string,
   cssCode: string,
   jsCode: string,
-  channelToken: string
+  channelToken: string,
+  inspectorColors?: InspectorThemeColors
 ): CompiledPreviewResult {
   const rawHtml = htmlCode || '';
   const rawCss = cssCode || '';
@@ -367,147 +311,33 @@ export function compilePreviewDocument(
   const jsLineCount = countLines(rawJs);
 
   const runtimeScript = buildRuntimeCaptureScript(channelToken);
-  const hasCss = rawCss.trim().length > 0;
-  const hasJs = rawJs.trim().length > 0;
+  const colors = inspectorColors || getInspectorThemeColors();
 
-  const isFullHtml = /<html[\s>]|<!doctype/i.test(rawHtml);
-  const segments: BuildSegment[] = [];
-
-  const pushCssSegments = () => {
-    if (!hasCss) return;
-    segments.push({ kind: 'wrapper', text: '\n<style id="coderlive-user-css">\n', origStartLine: 1, firstLineColOffset: 0 });
-    segments.push({ kind: 'css', text: rawCss, origStartLine: 1, firstLineColOffset: 0 });
-    segments.push({ kind: 'wrapper', text: '\n</style>\n', origStartLine: 1, firstLineColOffset: 0 });
-  };
-
-  const pushJsSegments = () => {
-    if (!hasJs) return;
-    segments.push({ kind: 'wrapper', text: '\n<script id="coderlive-user-js">', origStartLine: 1, firstLineColOffset: 0 });
-    segments.push({ kind: 'js', text: rawJs, origStartLine: 1, firstLineColOffset: 0 });
-    segments.push({ kind: 'wrapper', text: '\n//# sourceURL=coderlive-tab-js.js\n</script>\n', origStartLine: 1, firstLineColOffset: 0 });
-  };
-
-  if (!isFullHtml) {
-    segments.push({
-      kind: 'wrapper',
-      text: '<!DOCTYPE html>\n<html lang="vi">\n<head>\n  <meta charset="UTF-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n  <title>Coderlive Preview</title>\n',
-      origStartLine: 1,
-      firstLineColOffset: 0,
-    });
-    segments.push({ kind: 'runtime', text: runtimeScript, origStartLine: 1, firstLineColOffset: 0 });
-    pushCssSegments();
-    segments.push({ kind: 'wrapper', text: '\n</head>\n<body>\n', origStartLine: 1, firstLineColOffset: 0 });
-    if (rawHtml.length > 0) {
-      segments.push({ kind: 'html', text: rawHtml, origStartLine: 1, firstLineColOffset: 0 });
-    }
-    pushJsSegments();
-    segments.push({ kind: 'wrapper', text: '\n</body>\n</html>', origStartLine: 1, firstLineColOffset: 0 });
-
-    return finalizeSegments(segments, htmlLineCount, cssLineCount, jsLineCount);
-  }
-
-  // Full HTML document: tính chính xác các điểm chèn trong rawHtml
-  type Insertion = { pos: number; order: number; emit: () => void };
-  const insertions: Insertion[] = [];
-
-  // 1. Chèn runtime script sớm nhất có thể (ngay sau <head>, hoặc sau <html>, hoặc đầu file)
-  const headOpenMatch = rawHtml.match(/<head\b[^>]*>/i);
-  const htmlOpenMatch = rawHtml.match(/<html\b[^>]*>/i);
-  const doctypeMatch = rawHtml.match(/<!doctype[^>]*>/i);
-
-  let runtimePos = 0;
-  if (headOpenMatch && headOpenMatch.index !== undefined) {
-    runtimePos = headOpenMatch.index + headOpenMatch[0].length;
-  } else if (htmlOpenMatch && htmlOpenMatch.index !== undefined) {
-    runtimePos = htmlOpenMatch.index + htmlOpenMatch[0].length;
-  } else if (doctypeMatch && doctypeMatch.index !== undefined) {
-    runtimePos = doctypeMatch.index + doctypeMatch[0].length;
-  }
-
-  insertions.push({
-    pos: runtimePos,
-    order: 0,
-    emit: () => {
-      segments.push({ kind: 'wrapper', text: '\n', origStartLine: 1, firstLineColOffset: 0 });
-      segments.push({ kind: 'runtime', text: runtimeScript, origStartLine: 1, firstLineColOffset: 0 });
-      segments.push({ kind: 'wrapper', text: '\n', origStartLine: 1, firstLineColOffset: 0 });
-    },
+  const built = buildInspectablePreviewDocument({
+    html: rawHtml,
+    css: rawCss,
+    js: rawJs,
+    accent: colors.accent,
+    accentSoft: colors.accentSoft,
+    onAccent: colors.onAccent,
+    title: 'Coderlive Preview',
+    headExtra: runtimeScript,
+    cssElementId: 'coderlive-user-css',
+    jsElementId: 'coderlive-user-js',
+    jsSourceUrl: 'coderlive-tab-js.js',
   });
 
-  // 2. Chèn CSS trước </head>, hoặc sau <head>, hoặc trước <body, hoặc sau runtime
-  if (hasCss) {
-    const headCloseMatch = rawHtml.match(/<\/head>/i);
-    const bodyOpenMatch = rawHtml.match(/<body\b[^>]*>/i);
-    let cssPos = runtimePos;
-    if (headCloseMatch && headCloseMatch.index !== undefined) {
-      cssPos = headCloseMatch.index;
-    } else if (headOpenMatch && headOpenMatch.index !== undefined) {
-      cssPos = headOpenMatch.index + headOpenMatch[0].length;
-    } else if (bodyOpenMatch && bodyOpenMatch.index !== undefined) {
-      cssPos = bodyOpenMatch.index;
-    }
-    insertions.push({
-      pos: cssPos,
-      order: 1,
-      emit: pushCssSegments,
-    });
-  }
-
-  // 3. Chèn JS trước </body> hoặc cuối tài liệu
-  if (hasJs) {
-    const bodyCloseMatch = rawHtml.match(/<\/body>/i);
-    const jsPos =
-      bodyCloseMatch && bodyCloseMatch.index !== undefined ? bodyCloseMatch.index : rawHtml.length;
-    insertions.push({
-      pos: jsPos,
-      order: 2,
-      emit: pushJsSegments,
-    });
-  }
-
-  insertions.sort((a, b) => (a.pos !== b.pos ? a.pos - b.pos : a.order - b.order));
-
-  let cursor = 0;
-  let origLine = 1;
-  let origColOffset = 0;
-
-  const emitHtmlSlice = (start: number, end: number) => {
-    if (end <= start) return;
-    const chunk = rawHtml.slice(start, end);
-    segments.push({
-      kind: 'html',
-      text: chunk,
-      origStartLine: origLine,
-      firstLineColOffset: origColOffset,
-    });
-    let newlines = 0;
-    let lastNl = -1;
-    for (let i = 0; i < chunk.length; i++) {
-      if (chunk.charCodeAt(i) === 10) {
-        newlines++;
-        lastNl = i;
-      }
-    }
-    origLine += newlines;
-    if (newlines > 0) {
-      origColOffset = chunk.length - lastNl - 1;
-    } else {
-      origColOffset += chunk.length;
-    }
+  return {
+    srcDoc: built.srcDoc,
+    domNonce: built.nonce,
+    sourceMap: {
+      ranges: built.ranges,
+      totalLines: built.totalLines,
+      htmlLineCount,
+      cssLineCount,
+      jsLineCount,
+    },
   };
-
-  for (const ins of insertions) {
-    if (ins.pos > cursor) {
-      emitHtmlSlice(cursor, ins.pos);
-      cursor = ins.pos;
-    }
-    ins.emit();
-  }
-  if (cursor < rawHtml.length) {
-    emitHtmlSlice(cursor, rawHtml.length);
-  }
-
-  return finalizeSegments(segments, htmlLineCount, cssLineCount, jsLineCount);
 }
 
 interface ParsedStackFrame {

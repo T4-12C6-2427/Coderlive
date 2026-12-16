@@ -187,6 +187,9 @@ export interface ThemeSettings {
   // Corner FPS meter preferences
   showFps?: boolean;
   fpsCorner?: FpsCorner;
+
+  // Time-lapse typing history recording (personal projects, local only)
+  recordTypingHistory?: boolean;
 }
 
 export type FpsCorner = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';

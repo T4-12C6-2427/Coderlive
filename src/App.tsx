@@ -43,6 +43,22 @@ import { BackgroundLayer } from './components/background/BackgroundLayer';
 import { useTheme } from './contexts/ThemeContext';
 import { Toast } from './components/ui/Feedback';
 import { useVisualViewport } from './hooks/useViewport';
+import { useTimelineRecorder } from './hooks/useTimelineRecorder';
+import { deleteTimeline, loadTimeline } from './lib/replay/timelineStorage';
+import {
+  clearCollabReplaySessionCache,
+  loadCollabProjectReplayTimeline,
+} from './lib/replay/collabReplayLoader';
+import { Timeline } from './lib/replay/timelineEngine';
+import {
+  ReplayPlayerModal,
+  ReplayPresentationContext,
+} from './components/replay/ReplayPlayerModal';
+import {
+  clearPresentationPreference,
+  hasForeignAuthorsInTimeline,
+  ReplayMemberRole,
+} from './lib/replay/presentationMode';
 import {
   CANONICAL_LANGUAGES,
   LanguageId,
@@ -183,12 +199,15 @@ import {
   createNodesAtPath,
   createStarterVfsWorkspace,
   createVfsFromTabCodes,
-  extractLegacyTabCodesFromVfs,
+  createVfsWorkspaceFromNodes,
+  extractCanonicalTabCodesFromVfs,
   findNodeByPath,
   getEditorTabForLanguage,
   getFileLanguageFromName,
   getFolderDescendantIds,
+  getMaxVfsNodeUpdatedAt,
   getNodePath,
+  getVfsNodesSignature,
   getVfsStorageKey,
   isDescendantOrSelf,
   isHtmlFileName,
@@ -198,6 +217,7 @@ import {
   loadVfsWorkspace,
   pickPrimaryHtmlFile,
   resolveRelativeVfsPath,
+  sanitizeVfsNodesMap,
   saveVfsWorkspace,
   validateNodeName,
 } from './lib/vfsUtils';
@@ -296,7 +316,7 @@ export default function App() {
   }, []);
 
   const initialLegacyCodes = useMemo(
-    () => extractLegacyTabCodesFromVfs(initialScratchVfs),
+    () => extractCanonicalTabCodesFromVfs(initialScratchVfs),
     [initialScratchVfs]
   );
 
@@ -318,6 +338,72 @@ export default function App() {
   const collabVfsWorkspaceRef = useRef<VfsWorkspaceState>(collabVfsWorkspace);
   collabVfsWorkspaceRef.current = collabVfsWorkspace;
   const collabVfsInitializedRef = useRef<boolean>(false);
+
+  const commitVfsWorkspace = useCallback(
+    (nextOrUpdater: VfsWorkspaceState | ((prev: VfsWorkspaceState) => VfsWorkspaceState)) => {
+      const prev = vfsWorkspaceRef.current;
+      const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+      vfsWorkspaceRef.current = next;
+      setVfsWorkspace(next);
+      return next;
+    },
+    []
+  );
+
+  const commitCollabVfsWorkspace = useCallback(
+    (nextOrUpdater: VfsWorkspaceState | ((prev: VfsWorkspaceState) => VfsWorkspaceState)) => {
+      const prev = collabVfsWorkspaceRef.current;
+      const next = typeof nextOrUpdater === 'function' ? nextOrUpdater(prev) : nextOrUpdater;
+      collabVfsWorkspaceRef.current = next;
+      setCollabVfsWorkspace(next);
+      return next;
+    },
+    []
+  );
+
+  const resolvePersonalProjectVfs = useCallback(
+    (project: Project, targetUserId?: string | null): VfsWorkspaceState => {
+      const projVfsKey = getVfsStorageKey({
+        isSharedView: false,
+        projectId: project.id,
+        userId: targetUserId ?? currentUser?.uid,
+      });
+      const localCached = loadVfsWorkspace(projVfsKey);
+      const cloudVfs =
+        project.vfsNodes && Object.keys(project.vfsNodes).length > 0
+          ? createVfsWorkspaceFromNodes(project.vfsNodes)
+          : null;
+
+      if (localCached && cloudVfs) {
+        const localMax = getMaxVfsNodeUpdatedAt(localCached.nodes);
+        const cloudMax = getMaxVfsNodeUpdatedAt(cloudVfs.nodes);
+        const cloudUpdatedMs = project.updatedAt ? Date.parse(project.updatedAt) || 0 : 0;
+        if (cloudMax > localMax || cloudUpdatedMs > localMax) {
+          const sameSig =
+            getVfsNodesSignature(localCached.nodes) === getVfsNodesSignature(cloudVfs.nodes);
+          if (sameSig) return localCached;
+          const validOpenIds = localCached.openFileIds.filter((id) => Boolean(cloudVfs.nodes[id]));
+          return {
+            ...cloudVfs,
+            activeFileId:
+              localCached.activeFileId && cloudVfs.nodes[localCached.activeFileId]
+                ? localCached.activeFileId
+                : cloudVfs.activeFileId,
+            openFileIds: validOpenIds.length > 0 ? validOpenIds : cloudVfs.openFileIds,
+            isExplorerOpen: localCached.isExplorerOpen,
+          };
+        }
+        return localCached;
+      }
+
+      return (
+        localCached ||
+        cloudVfs ||
+        createVfsFromTabCodes(project.htmlCode, project.cssCode || '', project.jsCode || '')
+      );
+    },
+    [currentUser?.uid]
+  );
 
   const [previewVfsSnapshot, setPreviewVfsSnapshot] = useState<{
     nodes: VfsWorkspaceState['nodes'];
@@ -866,9 +952,9 @@ export default function App() {
         if (isVfsMode) {
           e.preventDefault();
           if (isCollabMode) {
-            setCollabVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
+            commitCollabVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
           } else {
-            setVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
+            commitVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
           }
           return;
         }
@@ -940,6 +1026,8 @@ export default function App() {
     line: number;
     col?: number;
     nonce: number;
+    selectOpeningTag?: boolean;
+    flashLine?: boolean;
   } | null>(null);
   const [appliedHighlightTarget, setAppliedHighlightTarget] = useState<{
     tab: EditorTab;
@@ -964,7 +1052,7 @@ export default function App() {
 
   const getLiveCodes = useCallback((): { html: string; css: string; js: string } => {
     if (isCollabMode) {
-      const legacy = extractLegacyTabCodesFromVfs(collabVfsWorkspaceRef.current);
+      const legacy = extractCanonicalTabCodesFromVfs(collabVfsWorkspaceRef.current);
       if (legacy.htmlCode || legacy.cssCode || legacy.jsCode) {
         return { html: legacy.htmlCode, css: legacy.cssCode, js: legacy.jsCode };
       }
@@ -975,7 +1063,7 @@ export default function App() {
       return { html: '', css: '', js: '' };
     }
     if (isVfsMode) {
-      const legacy = extractLegacyTabCodesFromVfs(vfsWorkspaceRef.current);
+      const legacy = extractCanonicalTabCodesFromVfs(vfsWorkspaceRef.current);
       return { html: legacy.htmlCode, css: legacy.cssCode, js: legacy.jsCode };
     }
     return { html: htmlCode, css: cssCode, js: jsCode };
@@ -1341,13 +1429,12 @@ export default function App() {
             projectId: fallback.id,
             userId: currentUser?.uid,
           });
-          const fallbackVfs =
-            loadVfsWorkspace(fallbackKey) ||
-            createVfsFromTabCodes(fallback.htmlCode, fallback.cssCode || '', fallback.jsCode || '');
-          const legacy = extractLegacyTabCodesFromVfs(fallbackVfs);
+          const fallbackVfs = resolvePersonalProjectVfs(fallback, currentUser?.uid);
+          const legacy = extractCanonicalTabCodesFromVfs(fallbackVfs);
           setActiveProject(fallback);
+          saveVfsWorkspace(fallbackKey, fallbackVfs);
           hydratedVfsKeyRef.current = fallbackKey;
-          setVfsWorkspace(fallbackVfs);
+          commitVfsWorkspace(fallbackVfs);
           setPreviewVfsSnapshot({
             nodes: fallbackVfs.nodes,
             activeHtmlId: fallbackVfs.activePreviewHtmlId,
@@ -1371,7 +1458,7 @@ export default function App() {
             projectId: null,
             userId: currentUser?.uid,
           });
-          setVfsWorkspace(blankVfs);
+          commitVfsWorkspace(blankVfs);
           setPreviewVfsSnapshot({
             nodes: blankVfs.nodes,
             activeHtmlId: blankVfs.activePreviewHtmlId,
@@ -1414,7 +1501,7 @@ export default function App() {
     let hasAppliedInitialSnapshotPreview = false;
     setCollabDocReady(false);
     setCollabSyncState('connecting');
-    setCollabVfsWorkspace((prev) =>
+    commitCollabVfsWorkspace((prev) =>
       createVfsFromTabCodes('', '', '', { isExplorerOpen: prev.isExplorerOpen })
     );
 
@@ -2032,7 +2119,7 @@ export default function App() {
       const previewHtmlNode =
         (vfs.activePreviewHtmlId ? vfs.nodes[vfs.activePreviewHtmlId] : null) ||
         pickPrimaryHtmlFile(vfs.nodes);
-      const legacy = extractLegacyTabCodesFromVfs(vfs);
+      const legacy = extractCanonicalTabCodesFromVfs(vfs);
       const effHtml = previewHtmlNode?.content ?? legacy.htmlCode;
       setPreviewVfsSnapshot({
         nodes: vfs.nodes,
@@ -2213,17 +2300,283 @@ export default function App() {
     scheduleVfsPreviewAndChecks,
   ]);
 
-  // Persist VFS workspace in localStorage & keep legacy html/css/js synced for Cloud Save / single-HTML download
+  // Persist VFS workspace in localStorage & keep canonical html/css/js synced for Cloud Save / single-HTML download
   useEffect(() => {
     if (!isVfsMode || isCollabMode || authLoading) return;
     if (currentVfsStorageKey && hydratedVfsKeyRef.current === currentVfsStorageKey) {
       saveVfsWorkspace(currentVfsStorageKey, vfsWorkspace);
     }
-    const legacy = extractLegacyTabCodesFromVfs(vfsWorkspace);
-    setHtmlCode((prev) => (prev === legacy.htmlCode ? prev : legacy.htmlCode));
-    setCssCode((prev) => (prev === legacy.cssCode ? prev : legacy.cssCode));
-    setJsCode((prev) => (prev === legacy.jsCode ? prev : legacy.jsCode));
+    const canonical = extractCanonicalTabCodesFromVfs(vfsWorkspace);
+    setHtmlCode((prev) => (prev === canonical.htmlCode ? prev : canonical.htmlCode));
+    setCssCode((prev) => (prev === canonical.cssCode ? prev : canonical.cssCode));
+    setJsCode((prev) => (prev === canonical.jsCode ? prev : canonical.jsCode));
   }, [isVfsMode, isCollabMode, authLoading, currentVfsStorageKey, vfsWorkspace]);
+
+  // Ghi lại quá trình gõ code cục bộ (chỉ dành cho dự án cá nhân, không bật ở dự án nhóm hoặc chia sẻ)
+  const personalReplayTexts = useMemo(() => {
+    const canonical = extractCanonicalTabCodesFromVfs(vfsWorkspace);
+    return {
+      html: canonical.htmlCode,
+      css: canonical.cssCode,
+      js: canonical.jsCode,
+    };
+  }, [vfsWorkspace]);
+
+  const isPersonalTimelineReady =
+    !authLoading &&
+    !isSharedView &&
+    !isCollabMode &&
+    Boolean(activeProject?.id) &&
+    hydratedVfsKeyRef.current === currentVfsStorageKey;
+
+  const personalTimelineEnabled =
+    !isSharedView && !isCollabMode && settings.recordTypingHistory !== false;
+
+  const {
+    isSessionOnly: isTimelineSessionOnly,
+    flushNow: flushTimelineNow,
+    markPendingKind,
+  } = useTimelineRecorder(
+    !isSharedView && !isCollabMode ? activeProject?.id ?? null : null,
+    personalReplayTexts,
+    {
+      ready: isPersonalTimelineReady,
+      enabled: personalTimelineEnabled,
+      recorderUid: currentUser?.uid || 'guest',
+    }
+  );
+
+  const replayRequestSeqRef = useRef<number>(0);
+
+  const [replayModalState, setReplayModalState] = useState<{
+    isOpen: boolean;
+    projectTitle: string;
+    timeline: Timeline | null;
+    isLoading: boolean;
+    loadingMessage: string;
+    error: string | null;
+    isTeamProject: boolean;
+    collabProject: CollabProject | null;
+    replayNote: string | null;
+    pendingConfirmChunks: number | null;
+    presentationContext: ReplayPresentationContext | null;
+  }>({
+    isOpen: false,
+    projectTitle: '',
+    timeline: null,
+    isLoading: false,
+    loadingMessage: 'Đang tải lịch sử...',
+    error: null,
+    isTeamProject: false,
+    collabProject: null,
+    replayNote: null,
+    pendingConfirmChunks: null,
+    presentationContext: null,
+  });
+
+  const handleOpenPersonalReplay = useCallback(
+    async (targetProject?: Project) => {
+      const target = targetProject ?? activeProject;
+      if (!target) {
+        showToast('Hãy chọn hoặc lưu một dự án cá nhân để xem lại quá trình.', 'info');
+        return;
+      }
+      const viewerId = currentUser?.uid || 'guest';
+      const viewerDisplayName = currentUser?.displayName || null;
+      const basePresentationContext: ReplayPresentationContext = {
+        projectId: target.id,
+        projectType: isSharedView ? 'shared' : 'personal',
+        role: !isSharedView && target.userId === viewerId ? 'owner' : 'none',
+        projectOwnerId: target.userId,
+        viewerUserId: viewerId,
+        viewerDisplayName,
+        recorderUserId: null,
+        isSharedOrInvitePath: isSharedView,
+        hasForeignAuthors: false,
+      };
+      const reqId = ++replayRequestSeqRef.current;
+      setReplayModalState({
+        isOpen: true,
+        projectTitle: target.title,
+        timeline: null,
+        isLoading: true,
+        loadingMessage: 'Đang tải lịch sử...',
+        error: null,
+        isTeamProject: false,
+        collabProject: null,
+        replayNote: null,
+        pendingConfirmChunks: null,
+        presentationContext: basePresentationContext,
+      });
+      try {
+        if (target.id === activeProject?.id) {
+          await flushTimelineNow();
+        }
+        const loaded = await loadTimeline(target.id);
+        if (replayRequestSeqRef.current !== reqId) return;
+        const hasForeign = hasForeignAuthorsInTimeline(loaded, [
+          viewerDisplayName,
+          viewerId,
+        ]);
+        const recorderUserId = loaded
+          ? loaded.recorderUid ??
+            (!isSharedView && target.userId === viewerId && !hasForeign ? viewerId : null)
+          : null;
+        setReplayModalState({
+          isOpen: true,
+          projectTitle: target.title,
+          timeline: loaded,
+          isLoading: false,
+          loadingMessage: 'Đang tải lịch sử...',
+          error: null,
+          isTeamProject: false,
+          collabProject: null,
+          replayNote: null,
+          pendingConfirmChunks: null,
+          presentationContext: {
+            ...basePresentationContext,
+            recorderUserId,
+            hasForeignAuthors: hasForeign,
+          },
+        });
+      } catch (err: any) {
+        if (replayRequestSeqRef.current !== reqId) return;
+        setReplayModalState({
+          isOpen: true,
+          projectTitle: target.title,
+          timeline: null,
+          isLoading: false,
+          loadingMessage: 'Đang tải lịch sử...',
+          error: err?.message || 'Không thể đọc lịch sử cục bộ của dự án này.',
+          isTeamProject: false,
+          collabProject: null,
+          replayNote: null,
+          pendingConfirmChunks: null,
+          presentationContext: basePresentationContext,
+        });
+      }
+    },
+    [
+      activeProject,
+      currentUser?.displayName,
+      currentUser?.uid,
+      flushTimelineNow,
+      isSharedView,
+      showToast,
+    ]
+  );
+
+  const handleOpenCollabReplay = useCallback(
+    async (
+      targetCollab?: CollabProject,
+      options?: { forceRefresh?: boolean; confirmLargeLoad?: boolean }
+    ) => {
+      const target = targetCollab ?? activeCollabProject;
+      if (!target) {
+        showToast('Hãy chọn hoặc mở một dự án nhóm để xem lại quá trình.', 'info');
+        return;
+      }
+      const rawRole = currentUser?.uid ? target.members?.[currentUser.uid] : undefined;
+      const memberRole: ReplayMemberRole =
+        rawRole === 'owner' || rawRole === 'editor' || rawRole === 'viewer'
+          ? rawRole
+          : 'none';
+      const teamPresentationContext: ReplayPresentationContext = {
+        projectId: target.id,
+        projectType: 'collab',
+        role: memberRole,
+        projectOwnerId: target.ownerId,
+        viewerUserId: currentUser?.uid || null,
+        viewerDisplayName: currentUser?.displayName || null,
+        recorderUserId: null,
+        isSharedOrInvitePath: isSharedView,
+        hasForeignAuthors: true,
+      };
+      const reqId = ++replayRequestSeqRef.current;
+      setReplayModalState({
+        isOpen: true,
+        projectTitle: target.title,
+        timeline: null,
+        isLoading: true,
+        loadingMessage: 'Đang tải lịch sử...',
+        error: null,
+        isTeamProject: true,
+        collabProject: target,
+        replayNote: null,
+        pendingConfirmChunks: null,
+        presentationContext: teamPresentationContext,
+      });
+      try {
+        const result = await loadCollabProjectReplayTimeline(target, {
+          currentUserId: currentUser?.uid,
+          currentUserName: currentUser?.displayName || undefined,
+          forceRefresh: options?.forceRefresh,
+          confirmLargeLoad: options?.confirmLargeLoad,
+          onProgress: (msg) => {
+            if (replayRequestSeqRef.current !== reqId) return;
+            setReplayModalState((prev) => ({
+              ...prev,
+              loadingMessage: msg,
+            }));
+          },
+        });
+        if (replayRequestSeqRef.current !== reqId) return;
+
+        if (result.status === 'needs_confirmation') {
+          setReplayModalState({
+            isOpen: true,
+            projectTitle: target.title,
+            timeline: null,
+            isLoading: false,
+            loadingMessage: 'Đang tải lịch sử...',
+            error: null,
+            isTeamProject: true,
+            collabProject: target,
+            replayNote: null,
+            pendingConfirmChunks: result.chunkCount,
+            presentationContext: teamPresentationContext,
+          });
+          return;
+        }
+
+        const replayNote = result.usedSnapshotBase
+          ? result.chunkCount > 0
+            ? 'Bắt đầu từ bản chụp nén gần nhất của dự án nhóm.'
+            : 'Mọi thay đổi cũ đã được nén vào bản chụp hiện tại.'
+          : null;
+
+        setReplayModalState({
+          isOpen: true,
+          projectTitle: target.title,
+          timeline: result.timeline,
+          isLoading: false,
+          loadingMessage: 'Đang tải lịch sử...',
+          error: null,
+          isTeamProject: true,
+          collabProject: target,
+          replayNote,
+          pendingConfirmChunks: null,
+          presentationContext: teamPresentationContext,
+        });
+      } catch (err: any) {
+        if (replayRequestSeqRef.current !== reqId) return;
+        setReplayModalState({
+          isOpen: true,
+          projectTitle: target.title,
+          timeline: null,
+          isLoading: false,
+          loadingMessage: 'Đang tải lịch sử...',
+          error: err?.message || 'Không thể tải lịch sử của dự án nhóm.',
+          isTeamProject: true,
+          collabProject: target,
+          replayNote: null,
+          pendingConfirmChunks: null,
+          presentationContext: teamPresentationContext,
+        });
+      }
+    },
+    [activeCollabProject, currentUser?.displayName, currentUser?.uid, isSharedView, showToast]
+  );
 
   const isPreviewEmpty = isVfsMode
     ? !compiledPreview.srcDoc
@@ -2232,10 +2585,17 @@ export default function App() {
   const resetToBlankEditor = useCallback(() => {
     cancelScheduledPreviewAndChecks();
     const blankVfs = createVfsFromTabCodes('', '', '');
+    const scratchKey = getVfsStorageKey({
+      isSharedView: false,
+      collabProjectId: null,
+      projectId: null,
+      userId: currentUser?.uid,
+    });
     setActiveCollabProject(null);
     setActiveProject(null);
     setProjectTitle('Dự án chưa đặt tên');
-    setVfsWorkspace(blankVfs);
+    hydratedVfsKeyRef.current = scratchKey;
+    commitVfsWorkspace(blankVfs);
     setPreviewVfsSnapshot({
       nodes: blankVfs.nodes,
       activeHtmlId: blankVfs.activePreviewHtmlId,
@@ -2254,7 +2614,7 @@ export default function App() {
     setStaticIssues([]);
     setCloudSaveStatus('idle');
     setHasUnsavedChanges(false);
-  }, [cancelScheduledPreviewAndChecks, updatePreviewSnapshot]);
+  }, [cancelScheduledPreviewAndChecks, commitVfsWorkspace, currentUser?.uid, updatePreviewSnapshot]);
 
   // Load saved guest drafts list without wiping current persisted VFS workspace
   useEffect(() => {
@@ -2274,54 +2634,74 @@ export default function App() {
     }
   }, [authLoading, activeProject, activeCollabProject, isSharedView, isVfsMode, isCodeEmpty]);
 
-  // Cloud Auto-save to Firestore for logged in personal projects (debounce ~2s)
+  // Auto-save for personal projects (Cloud Firestore when signed in, localStorage when guest; debounce 1.5s)
   useEffect(() => {
-    if (!currentUser || !activeProject || activeCollabProject || isSharedView) return;
+    if (!activeProject || activeCollabProject || isSharedView) return;
+
+    const canonical = extractCanonicalTabCodesFromVfs(vfsWorkspace);
+    const sanitizedNodes = sanitizeVfsNodesMap(vfsWorkspace.nodes);
+    const baselineNodes =
+      activeProject.vfsNodes && Object.keys(activeProject.vfsNodes).length > 0
+        ? sanitizeVfsNodesMap(activeProject.vfsNodes)
+        : sanitizeVfsNodesMap(
+            createVfsFromTabCodes(
+              activeProject.htmlCode,
+              activeProject.cssCode || '',
+              activeProject.jsCode || ''
+            ).nodes
+          );
 
     const hasChanged =
-      htmlCode !== activeProject.htmlCode ||
-      cssCode !== (activeProject.cssCode || '') ||
-      jsCode !== (activeProject.jsCode || '') ||
-      projectTitle !== activeProject.title;
+      canonical.htmlCode !== activeProject.htmlCode ||
+      canonical.cssCode !== (activeProject.cssCode || '') ||
+      canonical.jsCode !== (activeProject.jsCode || '') ||
+      projectTitle !== activeProject.title ||
+      getVfsNodesSignature(sanitizedNodes) !== getVfsNodesSignature(baselineNodes);
 
     if (!hasChanged) {
       setHasUnsavedChanges(false);
       return;
     }
 
+    const targetUserId = currentUser?.uid || 'guest';
+    const targetProjectId = activeProject.id;
     setHasUnsavedChanges(true);
     setCloudSaveStatus('saving');
 
     const timer = setTimeout(async () => {
       try {
-        await updateProject(currentUser.uid, activeProject.id, {
+        const nowIso = new Date().toISOString();
+        await updateProject(targetUserId, targetProjectId, {
           title: projectTitle,
-          htmlCode,
-          cssCode,
-          jsCode,
+          htmlCode: canonical.htmlCode,
+          cssCode: canonical.cssCode,
+          jsCode: canonical.jsCode,
+          vfsNodes: sanitizedNodes,
         });
         setActiveProject((prev) =>
-          prev
+          prev && prev.id === targetProjectId
             ? {
                 ...prev,
                 title: projectTitle,
-                htmlCode,
-                cssCode,
-                jsCode,
-                updatedAt: new Date().toISOString(),
+                htmlCode: canonical.htmlCode,
+                cssCode: canonical.cssCode,
+                jsCode: canonical.jsCode,
+                vfsNodes: sanitizedNodes,
+                updatedAt: nowIso,
               }
-            : null
+            : prev
         );
         setProjects((prev) =>
           prev.map((p) =>
-            p.id === activeProject.id
+            p.id === targetProjectId
               ? {
                   ...p,
                   title: projectTitle,
-                  htmlCode,
-                  cssCode,
-                  jsCode,
-                  updatedAt: new Date().toISOString(),
+                  htmlCode: canonical.htmlCode,
+                  cssCode: canonical.cssCode,
+                  jsCode: canonical.jsCode,
+                  vfsNodes: sanitizedNodes,
+                  updatedAt: nowIso,
                 }
               : p
           )
@@ -2329,13 +2709,13 @@ export default function App() {
         setCloudSaveStatus('saved');
         setHasUnsavedChanges(false);
       } catch (err) {
-        console.error('Lỗi tự động lưu đám mây:', err);
+        console.error('Lỗi tự động lưu dự án:', err);
         setCloudSaveStatus('error');
       }
-    }, 2000);
+    }, 1500);
 
     return () => clearTimeout(timer);
-  }, [htmlCode, cssCode, jsCode, projectTitle, currentUser, activeProject, activeCollabProject, isSharedView]);
+  }, [vfsWorkspace, projectTitle, currentUser?.uid, activeProject, activeCollabProject, isSharedView]);
 
   // Load guest projects list when not logged in (never auto-open on startup)
   useEffect(() => {
@@ -2374,7 +2754,7 @@ export default function App() {
       const savedUserVfs = loadVfsWorkspace(userScratchKey);
       hydratedVfsKeyRef.current = userScratchKey;
       if (savedUserVfs) {
-        setVfsWorkspace(savedUserVfs);
+        commitVfsWorkspace(savedUserVfs);
         applyVfsPreviewNow(savedUserVfs, true);
       }
       loadUserProjectsAndLastActive(currentUid);
@@ -2391,10 +2771,15 @@ export default function App() {
         setPendingJoinWaitState(null);
         setIsJoinByCodeModalOpen(true);
       } else {
-        const live = extractLegacyTabCodesFromVfs(vfsWorkspaceRef.current);
+        const live = extractCanonicalTabCodesFromVfs(vfsWorkspaceRef.current);
         const hasGuestWork =
           hasGuestEditedVfsRef.current &&
-          Boolean(live.htmlCode.trim() || live.cssCode.trim() || live.jsCode.trim());
+          Boolean(
+            live.htmlCode.trim() ||
+              live.cssCode.trim() ||
+              live.jsCode.trim() ||
+              !isVfsWorkspaceEmpty(vfsWorkspaceRef.current)
+          );
         if (hasGuestWork) {
           guestCodeSnapshotRef.current = {
             html: live.htmlCode,
@@ -2412,7 +2797,7 @@ export default function App() {
           const savedUserVfs = loadVfsWorkspace(userScratchKey);
           hydratedVfsKeyRef.current = userScratchKey;
           if (savedUserVfs) {
-            setVfsWorkspace(savedUserVfs);
+            commitVfsWorkspace(savedUserVfs);
             applyVfsPreviewNow(savedUserVfs, true);
           }
           loadUserProjectsAndLastActive(currentUid);
@@ -2424,6 +2809,7 @@ export default function App() {
       const guestProjects = getGuestProjects();
       setProjects(guestProjects);
       setCollabProjects([]);
+      clearCollabReplaySessionCache();
       setRecentProjects([]);
       const guestKey = getVfsStorageKey({
         isSharedView: false,
@@ -2492,6 +2878,8 @@ export default function App() {
     try {
       setIsGuestPromptOpen(false);
       setCloudSaveStatus('saving');
+      const guestVfsCopy = { ...vfsWorkspaceRef.current };
+      const sanitizedGuestNodes = sanitizeVfsNodesMap(guestVfsCopy.nodes);
       const snap = guestCodeSnapshotRef.current;
       const newProj = await saveProject(currentUser.uid, {
         title: 'Dự án từ phiên khách',
@@ -2499,9 +2887,9 @@ export default function App() {
         htmlCode: snap.html || htmlCode,
         cssCode: snap.css || cssCode,
         jsCode: snap.js || jsCode,
+        vfsNodes: sanitizedGuestNodes,
         authorEmail: formatPublicEmailOrUsername(currentUser.email) || undefined,
       });
-      const guestVfsCopy = { ...vfsWorkspaceRef.current };
       const projVfsKey = getVfsStorageKey({
         isSharedView: false,
         projectId: newProj.id,
@@ -2514,7 +2902,7 @@ export default function App() {
       const updatedList = await getUserProjects(currentUser.uid);
       setProjects(updatedList);
       setActiveProject(newProj);
-      setVfsWorkspace(guestVfsCopy);
+      commitVfsWorkspace(guestVfsCopy);
       applyVfsPreviewNow(guestVfsCopy, true);
       setProjectTitle(newProj.title);
       setHtmlCode(newProj.htmlCode);
@@ -2592,13 +2980,18 @@ export default function App() {
     }
 
     const targetUid = currentUser?.uid || 'guest';
+    const currentVfs = vfsWorkspaceRef.current;
+    const canonical = extractCanonicalTabCodesFromVfs(currentVfs);
+    const sanitizedNodes = sanitizeVfsNodesMap(currentVfs.nodes);
     setCloudSaveStatus('saving');
     try {
+      const nowIso = new Date().toISOString();
       await updateProject(targetUid, activeProject.id, {
         title: projectTitle,
-        htmlCode,
-        cssCode,
-        jsCode,
+        htmlCode: canonical.htmlCode,
+        cssCode: canonical.cssCode,
+        jsCode: canonical.jsCode,
+        vfsNodes: sanitizedNodes,
         languages: activeLanguages,
       });
       setActiveProject((prev) =>
@@ -2606,11 +2999,12 @@ export default function App() {
           ? {
               ...prev,
               title: projectTitle,
-              htmlCode,
-              cssCode,
-              jsCode,
+              htmlCode: canonical.htmlCode,
+              cssCode: canonical.cssCode,
+              jsCode: canonical.jsCode,
+              vfsNodes: sanitizedNodes,
               languages: activeLanguages,
-              updatedAt: new Date().toISOString(),
+              updatedAt: nowIso,
             }
           : null
       );
@@ -2633,17 +3027,16 @@ export default function App() {
         projectId: project.id,
         userId: currentUser?.uid,
       });
-      const restoredVfs =
-        loadVfsWorkspace(projVfsKey) ||
-        createVfsFromTabCodes(project.htmlCode, project.cssCode || '', project.jsCode || '');
-      const legacy = extractLegacyTabCodesFromVfs(restoredVfs);
+      const restoredVfs = resolvePersonalProjectVfs(project, currentUser?.uid);
+      const legacy = extractCanonicalTabCodesFromVfs(restoredVfs);
 
       setActiveCollabProject(null);
       setActiveProject(project);
       setActiveTemplateId(undefined);
       setProjectTitle(project.title);
+      saveVfsWorkspace(projVfsKey, restoredVfs);
       hydratedVfsKeyRef.current = projVfsKey;
-      setVfsWorkspace(restoredVfs);
+      commitVfsWorkspace(restoredVfs);
       setPreviewNavHistory([]);
       hasGuestEditedVfsRef.current = false;
       setHtmlCode(legacy.htmlCode);
@@ -2674,7 +3067,7 @@ export default function App() {
         localStorage.setItem('coderlive_last_guest_project', project.id);
       }
     },
-    [activeTab, currentUser, applyVfsPreviewNow]
+    [activeTab, currentUser, applyVfsPreviewNow, commitVfsWorkspace, resolvePersonalProjectVfs]
   );
 
   // Select collaborative team project (CollabProvider streams Y.Doc state live; visible tabs stay local per user)
@@ -2732,6 +3125,12 @@ export default function App() {
   const handleRestoreGuestDraft = useCallback(
     (draft: GuestDraft) => {
       const nextVfs = createVfsFromTabCodes(draft.htmlCode, draft.cssCode, draft.jsCode);
+      const scratchKey = getVfsStorageKey({
+        isSharedView: false,
+        collabProjectId: null,
+        projectId: null,
+        userId: currentUser?.uid,
+      });
       setActiveCollabProject(null);
       setActiveProject(null);
       setActiveTemplateId(undefined);
@@ -2740,7 +3139,8 @@ export default function App() {
           ? draft.title
           : 'Dự án chưa đặt tên'
       );
-      setVfsWorkspace(nextVfs);
+      hydratedVfsKeyRef.current = scratchKey;
+      commitVfsWorkspace(nextVfs);
       setPreviewNavHistory([]);
       hasGuestEditedVfsRef.current = true;
       setHtmlCode(draft.htmlCode);
@@ -2756,7 +3156,7 @@ export default function App() {
       setHasUnsavedChanges(Boolean(draft.htmlCode || draft.cssCode || draft.jsCode));
       showToast(`Đã khôi phục bản nháp "${draft.title}"`);
     },
-    [applyVfsPreviewNow, showToast]
+    [applyVfsPreviewNow, commitVfsWorkspace, currentUser?.uid, showToast]
   );
 
   const handleDeleteGuestDraft = useCallback(
@@ -2780,18 +3180,13 @@ export default function App() {
         projectId: personalProj.id,
         userId: currentUser.uid,
       });
-      const sourceVfs =
-        loadVfsWorkspace(projVfsKey) ||
-        createVfsFromTabCodes(
-          personalProj.htmlCode,
-          personalProj.cssCode || '',
-          personalProj.jsCode || ''
-        );
+      const sourceVfs = resolvePersonalProjectVfs(personalProj, currentUser.uid);
       const created = await convertPersonalToCollabProject(
         currentUser,
         personalProj,
         sourceVfs.nodes
       );
+      clearPresentationPreference(currentUser.uid, personalProj.id);
       await handleSelectCollabProject(created);
       setIsProjectsPanelOpen(false);
       setPendingRemovePersonalAfterConvert(personalProj);
@@ -2813,11 +3208,13 @@ export default function App() {
       // 1. Auto-save current personal project if it has unsaved changes
       if (!fromScratch && hasUnsavedChanges && activeProject && !activeCollabProject) {
         try {
+          const prevCanonical = extractCanonicalTabCodesFromVfs(vfsWorkspaceRef.current);
           await updateProject(targetUserId, activeProject.id, {
             title: projectTitle,
-            htmlCode,
-            cssCode,
-            jsCode,
+            htmlCode: prevCanonical.htmlCode,
+            cssCode: prevCanonical.cssCode,
+            jsCode: prevCanonical.jsCode,
+            vfsNodes: sanitizeVfsNodesMap(vfsWorkspaceRef.current.nodes),
             languages: activeLanguages,
           });
         } catch (err) {
@@ -2880,7 +3277,10 @@ export default function App() {
       }
 
       try {
-        const currentVfsCopy = fromScratch ? { ...vfsWorkspaceRef.current } : null;
+        const targetVfs = fromScratch
+          ? { ...vfsWorkspaceRef.current }
+          : createVfsFromTabCodes(minimalHtml, cssStarter, jsStarter);
+        const sanitizedTargetNodes = sanitizeVfsNodesMap(targetVfs.nodes);
         const newProj = await saveProject(targetUserId, {
           title: formData.title,
           description: formData.description,
@@ -2888,6 +3288,7 @@ export default function App() {
           htmlCode: minimalHtml,
           cssCode: cssStarter,
           jsCode: jsStarter,
+          vfsNodes: sanitizedTargetNodes,
           authorEmail: formatPublicEmailOrUsername(currentUser?.email) || undefined,
         });
 
@@ -2896,10 +3297,7 @@ export default function App() {
           projectId: newProj.id,
           userId: currentUser?.uid,
         });
-        saveVfsWorkspace(
-          newProjVfsKey,
-          currentVfsCopy || createVfsFromTabCodes(minimalHtml, cssStarter, jsStarter)
-        );
+        saveVfsWorkspace(newProjVfsKey, targetVfs);
         hydratedVfsKeyRef.current = newProjVfsKey;
         hasGuestEditedVfsRef.current = false;
 
@@ -3196,6 +3594,7 @@ export default function App() {
     try {
       const targetUid = currentUser?.uid || 'guest';
       await deleteProject(targetUid, projectId);
+      void deleteTimeline(projectId);
       const remaining = projects.filter((p) => p.id !== projectId);
       setProjects(remaining);
       if (currentUser) {
@@ -3215,6 +3614,19 @@ export default function App() {
     }
   };
 
+  const handleDeleteProjectHistory = useCallback(
+    async (projectId: string, targetTitle: string) => {
+      try {
+        await deleteTimeline(projectId);
+        showToast(`Đã xóa lịch sử quá trình của "${targetTitle}"`);
+      } catch (err) {
+        console.error('Lỗi khi xóa lịch sử quá trình:', err);
+        showToast('Không thể xóa lịch sử quá trình của dự án này', 'danger');
+      }
+    },
+    [showToast]
+  );
+
   // Delete team project (owner only)
   const handleDeleteCollabProject = async (collabProj: CollabProject) => {
     if (!currentUser || collabProj.ownerId !== currentUser.uid) {
@@ -3223,6 +3635,7 @@ export default function App() {
     }
     try {
       await deleteCollabProject(collabProj);
+      clearCollabReplaySessionCache(collabProj.id);
       setRecentProjects(removeRecentProject(currentUser.uid, collabProj.id, 'collab'));
       if (activeCollabProject?.id === collabProj.id) {
         setActiveCollabProject(null);
@@ -3244,6 +3657,7 @@ export default function App() {
     if (!currentUser || collabProj.ownerId === currentUser.uid) return;
     try {
       await leaveCollabProject(collabProj.id, currentUser.uid);
+      clearCollabReplaySessionCache(collabProj.id);
       setRecentProjects(removeRecentProject(currentUser.uid, collabProj.id, 'collab'));
       if (activeCollabProject?.id === collabProj.id) {
         setActiveCollabProject(null);
@@ -3349,21 +3763,21 @@ export default function App() {
   // Virtual File System handlers (Personal/Scratch local state & Team Project CRDT state)
   const handleVfsToggleExplorer = useCallback(() => {
     if (isCollabMode) {
-      setCollabVfsWorkspace((prev) => ({
+      commitCollabVfsWorkspace((prev) => ({
         ...prev,
         isExplorerOpen: !prev.isExplorerOpen,
       }));
       return;
     }
-    setVfsWorkspace((prev) => ({
+    commitVfsWorkspace((prev) => ({
       ...prev,
       isExplorerOpen: !prev.isExplorerOpen,
     }));
-  }, [isCollabMode]);
+  }, [isCollabMode, commitCollabVfsWorkspace, commitVfsWorkspace]);
 
   const handleVfsSelectFile = useCallback(
     (fileId: string) => {
-      const applySelect = (prev: VfsWorkspaceState): VfsWorkspaceState => {
+      const computeSelect = (prev: VfsWorkspaceState): VfsWorkspaceState => {
         const node = prev.nodes[fileId];
         if (!node || node.type !== 'file') return prev;
         const nextOpen = prev.openFileIds.includes(fileId)
@@ -3371,39 +3785,46 @@ export default function App() {
           : [...prev.openFileIds, fileId];
         const isHtml = isHtmlFileName(node.name);
         const nextPreviewId = isHtml ? fileId : prev.activePreviewHtmlId;
-        const nextState: VfsWorkspaceState = {
+        return {
           ...prev,
           activeFileId: fileId,
           openFileIds: nextOpen,
           activePreviewHtmlId: nextPreviewId,
         };
-        if (isHtml && prev.activePreviewHtmlId !== fileId) {
-          setPreviewNavHistory([]);
-          scheduleVfsPreviewAndChecks(nextState, true);
-        }
-        return nextState;
       };
 
       if (isCollabMode) {
-        setCollabVfsWorkspace((prev) => {
-          const nextState = applySelect(prev);
-          const node = nextState.nodes[fileId];
-          if (node && node.type === 'file') {
-            setActiveTab(getEditorTabForLanguage(getFileLanguageFromName(node.name)));
+        const prev = collabVfsWorkspaceRef.current;
+        const nextState = computeSelect(prev);
+        if (nextState === prev) return;
+        commitCollabVfsWorkspace(nextState);
+        const node = nextState.nodes[fileId];
+        if (node && node.type === 'file') {
+          setActiveTab(getEditorTabForLanguage(getFileLanguageFromName(node.name)));
+          if (isHtmlFileName(node.name) && prev.activePreviewHtmlId !== fileId) {
+            setPreviewNavHistory([]);
+            scheduleVfsPreviewAndChecks(nextState, true);
           }
-          return nextState;
-        });
+        }
         return;
       }
 
-      setVfsWorkspace(applySelect);
+      const prev = vfsWorkspaceRef.current;
+      const nextState = computeSelect(prev);
+      if (nextState === prev) return;
+      commitVfsWorkspace(nextState);
+      const node = nextState.nodes[fileId];
+      if (node && node.type === 'file' && isHtmlFileName(node.name) && prev.activePreviewHtmlId !== fileId) {
+        setPreviewNavHistory([]);
+        scheduleVfsPreviewAndChecks(nextState, true);
+      }
     },
-    [isCollabMode, scheduleVfsPreviewAndChecks]
+    [isCollabMode, commitCollabVfsWorkspace, commitVfsWorkspace, scheduleVfsPreviewAndChecks]
   );
 
   const handleVfsCloseOpenFile = useCallback(
     (fileId: string) => {
-      const applyClose = (prev: VfsWorkspaceState): VfsWorkspaceState => {
+      const computeClose = (prev: VfsWorkspaceState): VfsWorkspaceState => {
         const idx = prev.openFileIds.indexOf(fileId);
         if (idx === -1) return prev;
         const nextOpen = prev.openFileIds.filter((id) => id !== fileId);
@@ -3419,23 +3840,26 @@ export default function App() {
       };
 
       if (isCollabMode) {
-        setCollabVfsWorkspace((prev) => {
-          const nextState = applyClose(prev);
-          if (nextState.activeFileId && nextState.nodes[nextState.activeFileId]) {
-            setActiveTab(
-              getEditorTabForLanguage(
-                getFileLanguageFromName(nextState.nodes[nextState.activeFileId].name)
-              )
-            );
-          }
-          return nextState;
-        });
+        const prev = collabVfsWorkspaceRef.current;
+        const nextState = computeClose(prev);
+        if (nextState === prev) return;
+        commitCollabVfsWorkspace(nextState);
+        if (nextState.activeFileId && nextState.nodes[nextState.activeFileId]) {
+          setActiveTab(
+            getEditorTabForLanguage(
+              getFileLanguageFromName(nextState.nodes[nextState.activeFileId].name)
+            )
+          );
+        }
         return;
       }
 
-      setVfsWorkspace(applyClose);
+      const prev = vfsWorkspaceRef.current;
+      const nextState = computeClose(prev);
+      if (nextState === prev) return;
+      commitVfsWorkspace(nextState);
     },
-    [isCollabMode]
+    [isCollabMode, commitCollabVfsWorkspace, commitVfsWorkspace]
   );
 
   const handleVfsCodeChange = useCallback(
@@ -3447,7 +3871,7 @@ export default function App() {
         return;
       }
       hasGuestEditedVfsRef.current = true;
-      setVfsWorkspace((prev) => {
+      commitVfsWorkspace((prev) => {
         const existing = prev.nodes[fileId];
         if (!existing || existing.type !== 'file') return prev;
         if (existing.content === content) return prev;
@@ -3464,12 +3888,12 @@ export default function App() {
         };
       });
     },
-    [isCollabMode, isEditorReadOnly]
+    [isCollabMode, isEditorReadOnly, commitVfsWorkspace]
   );
 
   const handleVfsToggleFolder = useCallback(
     (folderId: string) => {
-      const applyToggle = (prev: VfsWorkspaceState): VfsWorkspaceState => ({
+      const computeToggle = (prev: VfsWorkspaceState): VfsWorkspaceState => ({
         ...prev,
         expandedFolderIds: {
           ...prev.expandedFolderIds,
@@ -3478,12 +3902,12 @@ export default function App() {
       });
 
       if (isCollabMode) {
-        setCollabVfsWorkspace(applyToggle);
+        commitCollabVfsWorkspace(computeToggle);
         return;
       }
-      setVfsWorkspace(applyToggle);
+      commitVfsWorkspace(computeToggle);
     },
-    [isCollabMode]
+    [isCollabMode, commitCollabVfsWorkspace, commitVfsWorkspace]
   );
 
   const handleVfsCreateNode = useCallback(
@@ -3583,7 +4007,7 @@ export default function App() {
         activePreviewHtmlId: nextPreviewHtmlId,
       };
 
-      setVfsWorkspace(nextState);
+      commitVfsWorkspace(nextState);
       if (type === 'file') {
         if (isHtml) setPreviewNavHistory([]);
         scheduleVfsPreviewAndChecks(nextState, true);
@@ -3596,7 +4020,7 @@ export default function App() {
       );
       return { ok: true, id: result.targetId };
     },
-    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+    [isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
   );
 
   const handleVfsImportFiles = useCallback(
@@ -3723,12 +4147,12 @@ export default function App() {
       };
 
       if (firstImportedHtmlId) setPreviewNavHistory([]);
-      setVfsWorkspace(nextState);
+      commitVfsWorkspace(nextState);
       scheduleVfsPreviewAndChecks(nextState, true);
       showToast(`Đã thêm ${importedCount} tệp vào dự án`, 'success');
       return { ok: true, count: importedCount };
     },
-    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+    [isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
   );
 
   const handleVfsRenameNode = useCallback(
@@ -3809,12 +4233,12 @@ export default function App() {
         activePreviewHtmlId: nextPreviewHtmlId,
       };
 
-      setVfsWorkspace(nextState);
+      commitVfsWorkspace(nextState);
       scheduleVfsPreviewAndChecks(nextState, true);
       showToast(`Đã đổi tên thành "${validation.name}"`, 'success');
       return { ok: true };
     },
-    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+    [isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
   );
 
   const handleVfsMoveNode = useCallback(
@@ -3894,12 +4318,12 @@ export default function App() {
         },
       };
 
-      setVfsWorkspace(nextState);
+      commitVfsWorkspace(nextState);
       scheduleVfsPreviewAndChecks(nextState, true);
       showToast(`Đã di chuyển "${target.name}"`, 'success');
       return { ok: true };
     },
-    [isCollabMode, isEditorReadOnly, scheduleVfsPreviewAndChecks, showToast]
+    [isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
   );
 
   const handleVfsDeleteNodes = useCallback(
@@ -4007,7 +4431,7 @@ export default function App() {
       };
 
       setPreviewNavHistory((prev) => prev.filter((id) => !removedIds.has(id) && Boolean(nextNodes[id])));
-      setVfsWorkspace(nextState);
+      commitVfsWorkspace(nextState);
       scheduleVfsPreviewAndChecks(nextState, true);
       if (existingTargets.length === 1) {
         showToast(`Đã xóa "${existingTargets[0].name}"`, 'info');
@@ -4015,7 +4439,14 @@ export default function App() {
         showToast(`Đã xóa ${existingTargets.length} mục đã chọn`, 'info');
       }
     },
-    [isCollabMode, isEditorReadOnly, reconcileCollabVfsState, scheduleVfsPreviewAndChecks, showToast]
+    [
+      isCollabMode,
+      isEditorReadOnly,
+      reconcileCollabVfsState,
+      commitVfsWorkspace,
+      scheduleVfsPreviewAndChecks,
+      showToast,
+    ]
   );
 
   const handleVfsDeleteNode = useCallback(
@@ -4054,12 +4485,15 @@ export default function App() {
       return;
     }
 
+    if (!isSharedView) {
+      markPendingKind('tool');
+    }
     hasGuestEditedVfsRef.current = false;
-    setVfsWorkspace(starter);
+    commitVfsWorkspace(starter);
     applyVfsPreviewNow(starter, true);
     setRefreshTrigger((prev) => prev + 1);
     showToast('Đã khôi phục dự án mẫu (index.html, about.html, css/style.css, js/main.js)', 'success');
-  }, [isCollabMode, isEditorReadOnly, applyVfsPreviewNow, showToast]);
+  }, [isCollabMode, isEditorReadOnly, isSharedView, markPendingKind, commitVfsWorkspace, applyVfsPreviewNow, showToast]);
 
   const handleRequestResetSampleProject = useCallback(() => {
     if (!isVfsMode) {
@@ -4111,14 +4545,20 @@ export default function App() {
         activePreviewHtmlId: fileId,
       };
       if (isCollabMode) {
-        collabVfsWorkspaceRef.current = nextState;
-        setCollabVfsWorkspace(nextState);
+        commitCollabVfsWorkspace(nextState);
       } else {
-        setVfsWorkspace(nextState);
+        commitVfsWorkspace(nextState);
       }
       applyVfsPreviewNow(nextState, true);
     },
-    [isVfsMode, isCollabMode, activeVfsWorkspaceRef, applyVfsPreviewNow]
+    [
+      isVfsMode,
+      isCollabMode,
+      activeVfsWorkspaceRef,
+      commitCollabVfsWorkspace,
+      commitVfsWorkspace,
+      applyVfsPreviewNow,
+    ]
   );
 
   const handleNavigatePreviewBack = useCallback(() => {
@@ -4135,10 +4575,9 @@ export default function App() {
             activePreviewHtmlId: targetId,
           };
           if (isCollabMode) {
-            collabVfsWorkspaceRef.current = nextState;
-            setCollabVfsWorkspace(nextState);
+            commitCollabVfsWorkspace(nextState);
           } else {
-            setVfsWorkspace(nextState);
+            commitVfsWorkspace(nextState);
           }
           applyVfsPreviewNow(nextState, true);
           return nextHist;
@@ -4146,7 +4585,14 @@ export default function App() {
       }
       return nextHist;
     });
-  }, [isVfsMode, isCollabMode, activeVfsWorkspaceRef, applyVfsPreviewNow]);
+  }, [
+    isVfsMode,
+    isCollabMode,
+    activeVfsWorkspaceRef,
+    commitCollabVfsWorkspace,
+    commitVfsWorkspace,
+    applyVfsPreviewNow,
+  ]);
 
   const handleNavigateRelativeLink = useCallback(
     (href: string, fromPath: string) => {
@@ -4178,10 +4624,9 @@ export default function App() {
         activePreviewHtmlId: targetNode.id,
       };
       if (isCollabMode) {
-        collabVfsWorkspaceRef.current = nextState;
-        setCollabVfsWorkspace(nextState);
+        commitCollabVfsWorkspace(nextState);
       } else {
-        setVfsWorkspace(nextState);
+        commitVfsWorkspace(nextState);
       }
       applyVfsPreviewNow(nextState, true);
     },
@@ -4190,15 +4635,26 @@ export default function App() {
       isCollabMode,
       activeVfsWorkspaceRef,
       compiledPreview.activeHtmlPath,
+      commitCollabVfsWorkspace,
+      commitVfsWorkspace,
       showToast,
       handleRuntimeMessage,
       applyVfsPreviewNow,
     ]
   );
 
-  // Nhảy tới đúng tab/tệp, dòng và cột khi bấm vào lỗi hoặc vấn đề
+  // Nhảy tới đúng tab/tệp, dòng và cột khi bấm vào lỗi, vấn đề hoặc nút Cây DOM
   const handleJumpToLocation = useCallback(
-    (loc: { tab: EditorTab; filePath?: string | null; line: number; col?: number }) => {
+    (loc: {
+      tab: EditorTab;
+      filePath?: string | null;
+      line: number;
+      col?: number;
+      selectOpeningTag?: boolean;
+      flashLine?: boolean;
+    }) => {
+      setExpandedPane((prev) => (prev === 'preview' ? null : prev));
+
       if (isVfsMode) {
         const current = activeVfsWorkspaceRef.current;
         let targetNode = loc.filePath ? findNodeByPath(current.nodes, loc.filePath, 'file') : null;
@@ -4220,10 +4676,10 @@ export default function App() {
               : [...prev.openFileIds, targetNode!.id],
           });
           if (isCollabMode) {
-            setCollabVfsWorkspace(applyJumpState);
+            commitCollabVfsWorkspace(applyJumpState);
             setActiveTab(resolvedTab);
           } else {
-            setVfsWorkspace(applyJumpState);
+            commitVfsWorkspace(applyJumpState);
           }
           setMobileTab('code');
           setCursorJumpTarget({
@@ -4232,12 +4688,14 @@ export default function App() {
             line: loc.line,
             col: loc.col ?? 1,
             nonce: Date.now() + Math.random(),
+            selectOpeningTag: loc.selectOpeningTag,
+            flashLine: loc.flashLine,
           });
           return;
         }
       }
 
-      if ((loc.tab === 'css' || loc.tab === 'js') && !activeLanguages.includes(loc.tab)) {
+      if (!activeLanguages.includes(loc.tab)) {
         const nextLangs = normalizeLanguages([...activeLanguages, loc.tab]);
         const nextRunHidden = { ...runHiddenTabs, [loc.tab]: true };
         setActiveLanguages(nextLangs);
@@ -4254,6 +4712,8 @@ export default function App() {
         line: loc.line,
         col: loc.col ?? 1,
         nonce: Date.now() + Math.random(),
+        selectOpeningTag: loc.selectOpeningTag,
+        flashLine: loc.flashLine,
       });
     },
     [isVfsMode, isCollabMode, activeVfsWorkspaceRef, activeLanguages, runHiddenTabs, currentTabViewKey]
@@ -4462,10 +4922,16 @@ export default function App() {
         updatePreviewSnapshot(eff.html, eff.css, eff.js, true);
       }
     } else if (snap.vfsSnapshot && isVfsMode) {
-      setVfsWorkspace(snap.vfsSnapshot);
+      if (!isSharedView) {
+        markPendingKind('tool');
+      }
+      commitVfsWorkspace(snap.vfsSnapshot);
       setPreviewNavHistory([]);
       applyVfsPreviewNow(snap.vfsSnapshot, true);
     } else {
+      if (!isSharedView) {
+        markPendingKind('tool');
+      }
       setHtmlCode(snap.htmlCode);
       setCssCode(snap.cssCode);
       setJsCode(snap.jsCode);
@@ -4485,6 +4951,8 @@ export default function App() {
     activeCollabProject,
     collabProviderInstance,
     isVfsMode,
+    isSharedView,
+    markPendingKind,
     currentTabViewKey,
     isCollabOwner,
     applyVfsPreviewNow,
@@ -4548,14 +5016,20 @@ export default function App() {
         setPreviewNavHistory([]);
         applyVfsPreviewNow(nextVfs, true);
       } else if (isVfsMode) {
+        if (!isSharedView) {
+          markPendingKind('tool');
+        }
         const nextVfs = createVfsFromTabCodes(nextHtml, nextCss, nextJs, {
           isExplorerOpen: vfsWorkspaceRef.current.isExplorerOpen,
         });
         hasGuestEditedVfsRef.current = true;
-        setVfsWorkspace(nextVfs);
+        commitVfsWorkspace(nextVfs);
         setPreviewNavHistory([]);
         applyVfsPreviewNow(nextVfs, true);
       } else {
+        if (!isSharedView) {
+          markPendingKind('tool');
+        }
         setHtmlCode(nextHtml);
         setCssCode(nextCss);
         setJsCode(nextJs);
@@ -4599,6 +5073,7 @@ export default function App() {
       activeTemplateId,
       activeCollabProject,
       isSharedView,
+      markPendingKind,
       currentTabViewKey,
       collabProviderInstance,
       isCollabOwner,
@@ -4617,11 +5092,13 @@ export default function App() {
       // Tự động lưu dự án cá nhân hiện tại nếu có thay đổi chưa lưu để không mất bài làm
       if (hasUnsavedChanges && activeProject && !activeCollabProject && !isSharedView) {
         try {
+          const prevCanonical = extractCanonicalTabCodesFromVfs(vfsWorkspaceRef.current);
           await updateProject(targetUserId, activeProject.id, {
             title: projectTitle,
-            htmlCode,
-            cssCode,
-            jsCode,
+            htmlCode: prevCanonical.htmlCode,
+            cssCode: prevCanonical.cssCode,
+            jsCode: prevCanonical.jsCode,
+            vfsNodes: sanitizeVfsNodesMap(vfsWorkspaceRef.current.nodes),
             languages: activeLanguages,
           });
         } catch (err) {
@@ -4636,6 +5113,11 @@ export default function App() {
       ]);
 
       try {
+        const templateVfs = createVfsFromTabCodes(
+          template.htmlCode,
+          template.cssCode || '',
+          template.jsCode || ''
+        );
         const created = await saveProject(targetUserId, {
           title: template.name.slice(0, 60),
           description: template.description || '',
@@ -4643,6 +5125,7 @@ export default function App() {
           htmlCode: template.htmlCode,
           cssCode: template.cssCode || '',
           jsCode: template.jsCode || '',
+          vfsNodes: sanitizeVfsNodesMap(templateVfs.nodes),
           authorEmail: currentUser
             ? formatPublicEmailOrUsername(currentUser.email) || undefined
             : undefined,
@@ -4786,8 +5269,14 @@ export default function App() {
           collabProviderInstance.setTabCode(activeTab, formatted);
         }
       } else if (isVfsMode && activeVfsId) {
+        if (!isSharedView) {
+          markPendingKind('tool', activeTab);
+        }
         handleVfsCodeChange(activeVfsId, formatted);
       } else {
+        if (!isSharedView) {
+          markPendingKind('tool', activeTab);
+        }
         if (activeTab === 'html') setHtmlCode(formatted);
         else if (activeTab === 'css') setCssCode(formatted);
         else if (activeTab === 'js') setJsCode(formatted);
@@ -4797,6 +5286,8 @@ export default function App() {
     activeTab,
     getLiveCodes,
     isEditorReadOnly,
+    isSharedView,
+    markPendingKind,
     activeCollabProject,
     collabProviderInstance,
     isVfsMode,
@@ -5085,8 +5576,15 @@ export default function App() {
 
   // Open code from learning section directly into the 3-tab editor
   const handleOpenLessonInEditor = useCallback((code: string) => {
+    const scratchKey = getVfsStorageKey({
+      isSharedView: false,
+      collabProjectId: null,
+      projectId: null,
+      userId: currentUser?.uid,
+    });
     setActiveCollabProject(null);
     setActiveProject(null);
+    hydratedVfsKeyRef.current = scratchKey;
     setActiveLanguages(['html', 'css', 'js']);
     setRunHiddenTabs({ css: true, js: true });
     saveTabViewSettings(
@@ -5116,7 +5614,7 @@ export default function App() {
         lessonVfs.activeFileId = jsFile.id;
       }
       hasGuestEditedVfsRef.current = true;
-      setVfsWorkspace(lessonVfs);
+      commitVfsWorkspace(lessonVfs);
       setPreviewNavHistory([]);
       setJsCode(code);
       setHtmlCode(lessonHtml);
@@ -5147,7 +5645,7 @@ export default function App() {
         if (jsFile) lessonVfs.activeFileId = jsFile.id;
       }
       hasGuestEditedVfsRef.current = true;
-      setVfsWorkspace(lessonVfs);
+      commitVfsWorkspace(lessonVfs);
       setPreviewNavHistory([]);
       setHtmlCode(extractedHtml);
       setCssCode(extractedCss);
@@ -5160,7 +5658,7 @@ export default function App() {
     setRefreshTrigger((prev) => prev + 1);
     setHasUnsavedChanges(true);
     setIsLearningOpen(false);
-  }, [applyVfsPreviewNow, currentUser?.uid]);
+  }, [applyVfsPreviewNow, commitVfsWorkspace, currentUser?.uid]);
 
   // Share URL calculation
   const currentShareUrl = useMemo(() => {
@@ -5294,6 +5792,17 @@ export default function App() {
           onForkProject={handleForkProject}
           onExitSharedView={handleExitSharedView}
           onOpenCloudDiagnostic={() => setIsCloudDiagnosticOpen(true)}
+          onOpenReplay={
+            !isSharedView && (activeCollabProject || activeProject)
+              ? () => {
+                  if (activeCollabProject) {
+                    void handleOpenCollabReplay(activeCollabProject);
+                  } else if (activeProject) {
+                    void handleOpenPersonalReplay(activeProject);
+                  }
+                }
+              : undefined
+          }
           isCollabProject={!!activeCollabProject}
           collabRole={activeCollabRole}
           collabMemberCount={activeCollabProject ? Object.keys(activeCollabProject.members).length : 0}
@@ -5501,6 +6010,7 @@ export default function App() {
               onToggleExpand={handleToggleExpandCode}
               focusNonce={editorFocusNonce}
               closeMenusNonce={closeMenusNonce}
+              projectScopeId={activeProject?.id || 'scratch'}
               collabProjectId={activeCollabProject?.id}
               collabYDoc={collabProviderInstance?.ydoc ?? null}
               collabSyncReady={collabDocReady}
@@ -5524,6 +6034,7 @@ export default function App() {
               onLocalCursorChange={handleLocalCursorChange}
               onLocalTyping={handleLocalTyping}
               onLocalInteraction={handleLocalEditorInteraction}
+              onEditorEditKind={markPendingKind}
               hideRemoteCursors={hideRemoteCursors}
               onCompositionChange={handleCompositionChange}
               lineComments={collabLineComments}
@@ -5587,9 +6098,12 @@ export default function App() {
               compiledSrcDoc={compiledPreview.srcDoc}
               sourceMap={compiledPreview.sourceMap}
               channelToken={compiledPreview.token}
+              domNonce={compiledPreview.domNonce ?? null}
+              activeHtmlPath={compiledPreview.activeHtmlPath}
               previewCodes={previewSnapshot}
               isEmptyPreview={isPreviewEmpty}
               theme={theme}
+              layoutMode={layout}
               onRefresh={handleRun}
               refreshTrigger={refreshTrigger}
               consoleMessages={consoleMessages}
@@ -5597,6 +6111,7 @@ export default function App() {
               onRuntimeMessage={handleRuntimeMessage}
               onClearConsole={() => setConsoleMessages([])}
               onJumpToLocation={handleJumpToLocation}
+              onInspectorToast={(msg, variant) => showToast(msg, variant || 'info')}
               htmlPages={vfsHtmlPages}
               activeHtmlPageId={compiledPreview.activeHtmlId ?? activeVfsWorkspace.activePreviewHtmlId}
               canNavigateBack={previewNavHistory.length > 0}
@@ -5720,6 +6235,11 @@ export default function App() {
         onCreateNewProject={handleOpenNewProjectModal}
         onRenameProject={handleRenameProject}
         onDeleteProject={handleDeleteProject}
+        onOpenProjectReplay={(proj) => {
+          setIsProjectsPanelOpen(false);
+          void handleOpenPersonalReplay(proj);
+        }}
+        onDeleteProjectHistory={handleDeleteProjectHistory}
         onEditProject={handleOpenEditProjectModal}
         onConvertToCollab={handleConvertPersonalToCollab}
         collabProjects={collabProjects}
@@ -5731,6 +6251,10 @@ export default function App() {
         onEditCollabProject={handleOpenEditCollabProjectModal}
         onOpenCollabInvite={(cp) => setInviteModalProjectId(cp.id)}
         onOpenCollabMembers={(cp) => setMembersModalProjectId(cp.id)}
+        onOpenCollabReplay={(cp) => {
+          setIsProjectsPanelOpen(false);
+          void handleOpenCollabReplay(cp);
+        }}
         onLeaveCollabProject={handleLeaveCollabProject}
         isLoading={isProjectsLoading}
         error={projectsLoadError}
@@ -5833,6 +6357,17 @@ export default function App() {
           setHasMountedLearn(true);
           setIsLearningOpen(true);
         }}
+        onOpenReplay={
+          !isSharedView && (activeCollabProject || activeProject)
+            ? () => {
+                if (activeCollabProject) {
+                  void handleOpenCollabReplay(activeCollabProject);
+                } else if (activeProject) {
+                  void handleOpenPersonalReplay(activeProject);
+                }
+              }
+            : undefined
+        }
         projects={projects}
         onSelectProject={handleSelectProject}
         isCodeEmpty={isCodeEmpty}
@@ -6124,6 +6659,49 @@ export default function App() {
         shareUrl={currentShareUrl}
         onToggleShare={handleToggleShare}
         projectTitle={projectTitle}
+      />
+
+      {/* Time-lapse Replay Player Modal */}
+      <ReplayPlayerModal
+        isOpen={replayModalState.isOpen}
+        onClose={() => {
+          replayRequestSeqRef.current += 1;
+          setReplayModalState((prev) => ({
+            ...prev,
+            isOpen: false,
+            isLoading: false,
+            pendingConfirmChunks: null,
+          }));
+        }}
+        projectTitle={replayModalState.projectTitle}
+        timeline={replayModalState.timeline}
+        isLoading={replayModalState.isLoading}
+        loadingMessage={replayModalState.loadingMessage}
+        error={replayModalState.error}
+        isSessionOnly={isTimelineSessionOnly}
+        isTeamProject={replayModalState.isTeamProject}
+        replayNote={replayModalState.replayNote}
+        pendingConfirmChunks={replayModalState.pendingConfirmChunks}
+        presentationContext={replayModalState.presentationContext}
+        onConfirmLargeLoad={
+          replayModalState.collabProject
+            ? () => {
+                void handleOpenCollabReplay(replayModalState.collabProject!, {
+                  forceRefresh: true,
+                  confirmLargeLoad: true,
+                });
+              }
+            : undefined
+        }
+        onRefresh={
+          replayModalState.isTeamProject && replayModalState.collabProject
+            ? () => {
+                void handleOpenCollabReplay(replayModalState.collabProject!, {
+                  forceRefresh: true,
+                });
+              }
+            : undefined
+        }
       />
 
       {/* Team Chat Strip (Stage 4) */}

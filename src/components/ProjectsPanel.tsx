@@ -39,6 +39,8 @@ export interface ProjectsPanelProps {
   onCreateNewProject: (defaultType?: 'personal' | 'collab') => void;
   onRenameProject: (projectId: string, newTitle: string) => void;
   onDeleteProject: (projectId: string) => void;
+  onOpenProjectReplay?: (project: Project) => void;
+  onDeleteProjectHistory?: (projectId: string, projectTitle: string) => void;
   onEditProject?: (project: Project) => void;
   onConvertToCollab?: (project: Project) => void;
   collabProjects?: CollabProject[];
@@ -50,6 +52,7 @@ export interface ProjectsPanelProps {
   onEditCollabProject?: (project: CollabProject) => void;
   onOpenCollabInvite?: (project: CollabProject) => void;
   onOpenCollabMembers?: (project: CollabProject) => void;
+  onOpenCollabReplay?: (project: CollabProject) => void;
   onLeaveCollabProject?: (project: CollabProject) => void;
   isLoading?: boolean;
   error?: string | null;
@@ -76,6 +79,8 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
   onCreateNewProject,
   onRenameProject,
   onDeleteProject,
+  onOpenProjectReplay,
+  onDeleteProjectHistory,
   onEditProject,
   onConvertToCollab,
   collabProjects = [],
@@ -87,6 +92,7 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
   onEditCollabProject,
   onOpenCollabInvite,
   onOpenCollabMembers,
+  onOpenCollabReplay,
   onLeaveCollabProject,
   isLoading = false,
   error = null,
@@ -107,6 +113,7 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [confirmDeleteHistoryKey, setConfirmDeleteHistoryKey] = useState<string | null>(null);
   const [confirmLeaveId, setConfirmLeaveId] = useState<string | null>(null);
   const [menuOpenKey, setMenuOpenKey] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -741,6 +748,20 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                                     </button>
                                   )}
 
+                                  {onOpenCollabReplay && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onOpenCollabReplay(cp);
+                                        setMenuOpenKey(null);
+                                      }}
+                                      className="touch-target-h w-full px-3 py-1.5 text-left text-secondary hover:text-primary hover:bg-[var(--border-subtle)] flex items-center gap-2 transition-colors cursor-pointer"
+                                    >
+                                      <History className="w-3.5 h-3.5 text-accent" strokeWidth={1.5} />
+                                      <span>Xem lại quá trình</span>
+                                    </button>
+                                  )}
+
                                   {onOpenCollabMembers && (
                                     <button
                                       type="button"
@@ -1054,12 +1075,42 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                                     <span>Đổi tên</span>
                                   </button>
 
+                                  {onOpenProjectReplay && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onOpenProjectReplay(p);
+                                        setMenuOpenKey(null);
+                                      }}
+                                      className="touch-target-h w-full px-3 py-1.5 text-left text-secondary hover:text-primary hover:bg-[var(--border-subtle)] flex items-center gap-2 transition-colors cursor-pointer"
+                                    >
+                                      <History className="w-3.5 h-3.5 text-accent" strokeWidth={1.5} />
+                                      <span>Xem lại quá trình</span>
+                                    </button>
+                                  )}
+
+                                  {onDeleteProjectHistory && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setConfirmDeleteHistoryKey(menuKey);
+                                        setConfirmDeleteKey(null);
+                                        setMenuOpenKey(null);
+                                      }}
+                                      className="touch-target-h w-full px-3 py-1.5 text-left text-secondary hover:text-primary hover:bg-[var(--border-subtle)] flex items-center gap-2 transition-colors cursor-pointer"
+                                    >
+                                      <History className="w-3.5 h-3.5 text-muted" strokeWidth={1.5} />
+                                      <span>Xóa lịch sử quá trình</span>
+                                    </button>
+                                  )}
+
                                   <div className="my-1 border-t border-subtle" />
 
                                   <button
                                     type="button"
                                     onClick={() => {
                                       setConfirmDeleteKey(menuKey);
+                                      setConfirmDeleteHistoryKey(null);
                                       setMenuOpenKey(null);
                                     }}
                                     className="touch-target-h w-full px-3 py-1.5 text-left text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] flex items-center gap-2 transition-colors cursor-pointer"
@@ -1072,6 +1123,33 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                             </div>
                           </div>
                         </div>
+
+                        {confirmDeleteHistoryKey === menuKey && onDeleteProjectHistory && (
+                          <div className="p-2 bg-elevated border border-default rounded-[var(--radius-sm)] flex flex-wrap items-center justify-between gap-2 text-xs animate-in fade-in duration-150">
+                            <span className="text-secondary font-medium text-[11px]">
+                              Xóa lịch sử gõ code của dự án này?
+                            </span>
+                            <div className="flex items-center touch-gap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeleteProjectHistory(p.id, p.title);
+                                  setConfirmDeleteHistoryKey(null);
+                                }}
+                                className="touch-target-h px-2.5 py-0.5 bg-[var(--color-danger)] text-[var(--accent-on)] text-[10px] font-semibold rounded-[var(--radius-xs)] hover:opacity-90 cursor-pointer"
+                              >
+                                Xóa lịch sử
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteHistoryKey(null)}
+                                className="touch-target-h px-2.5 py-0.5 bg-panel text-secondary text-[10px] rounded-[var(--radius-xs)] hover:text-primary cursor-pointer border border-subtle"
+                              >
+                                Hủy
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         {confirmDeleteKey === menuKey && (
                           <div className="p-2 bg-[var(--color-danger-soft)] border border-[var(--color-danger)]/30 rounded-[var(--radius-sm)] flex flex-wrap items-center justify-between gap-2 text-xs animate-in fade-in duration-150">

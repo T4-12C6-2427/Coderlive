@@ -37,6 +37,7 @@ import {
   FolderArchive,
   RotateCcw,
   PanelLeftOpen,
+  History,
 } from 'lucide-react';
 import {
   LayoutMode,
@@ -121,6 +122,9 @@ export interface HeaderProps {
   // Cloud Diagnostics
   onOpenCloudDiagnostic?: () => void;
 
+  // Time-lapse Replay
+  onOpenReplay?: () => void;
+
   // Collaborative team project props
   isCollabProject?: boolean;
   collabRole?: CollabRole;
@@ -190,6 +194,7 @@ export const Header: React.FC<HeaderProps> = ({
   onForkProject,
   onExitSharedView,
   onOpenCloudDiagnostic,
+  onOpenReplay,
   isCollabProject = false,
   collabRole,
   collabMemberCount = 0,
@@ -690,6 +695,20 @@ export const Header: React.FC<HeaderProps> = ({
                 <span className="hidden sm:inline">Lưu</span>
               </button>
 
+              {/* Time-lapse Replay quick button */}
+              {onOpenReplay && (
+                <IconButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={onOpenReplay}
+                  tooltip="Xem lại quá trình gõ code"
+                  aria-label="Xem lại quá trình"
+                  className="hidden sm:inline-flex"
+                >
+                  <History className="w-4 h-4" strokeWidth={1.5} />
+                </IconButton>
+              )}
+
               {/* 3. "Thêm" (⋯) Dropdown Menu */}
               <IconButton
                 ref={moreBtnRef}
@@ -878,6 +897,22 @@ export const Header: React.FC<HeaderProps> = ({
                   <span>Dự án của tôi</span>
                 </div>
                 <span className="text-[10px] text-muted font-mono">{projectCount}</span>
+              </button>
+            )}
+
+            {/* Time-lapse Replay */}
+            {onOpenReplay && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMoreDropdown(false);
+                  onOpenReplay();
+                }}
+                className="touch-target-h w-full text-left px-2.5 py-1.5 rounded-[var(--radius-sm)] text-secondary hover:text-primary hover:bg-[var(--border-subtle)] flex items-center gap-2 transition-colors cursor-pointer"
+                role="menuitem"
+              >
+                <History className="w-3.5 h-3.5 text-accent" strokeWidth={1.5} />
+                <span>Xem lại quá trình</span>
               </button>
             )}
 

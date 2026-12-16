@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import {
   Monitor,
   Tablet,
@@ -20,6 +20,8 @@ import {
   Minimize2,
   ArrowLeft,
   FileCode2,
+  GitFork,
+  X,
 } from 'lucide-react';
 import {
   DeviceMode,
@@ -28,9 +30,12 @@ import {
   StaticIssue,
   EditorTab,
   CollabPreviewSyncState,
+  LayoutMode,
 } from '../types';
 import { useTheme } from '../contexts/ThemeContext';
-import { useIsTouch } from '../hooks/useViewport';
+import { useIsMobile, useIsTouch } from '../hooks/useViewport';
+import { usePreviewInspector } from '../hooks/usePreviewInspector';
+import { DomTreePanel } from './DomTreePanel';
 import {
   PreviewSourceMap,
   isExtensionOrHostUrl,
@@ -41,6 +46,8 @@ interface PreviewPaneProps {
   compiledSrcDoc: string;
   sourceMap: PreviewSourceMap;
   channelToken: string;
+  domNonce?: string | null;
+  activeHtmlPath?: string | null;
   previewCodes: { html: string; css: string; js: string };
   theme?: ThemeMode;
   onRefresh: () => void;
@@ -50,7 +57,16 @@ interface PreviewPaneProps {
   staticIssues: StaticIssue[];
   onRuntimeMessage: (msg: ConsoleMessage) => void;
   onClearConsole: () => void;
-  onJumpToLocation?: (loc: { tab: EditorTab; filePath?: string | null; line: number; col?: number }) => void;
+  onJumpToLocation?: (loc: {
+    tab: EditorTab;
+    filePath?: string | null;
+    line: number;
+    col?: number;
+    selectOpeningTag?: boolean;
+    flashLine?: boolean;
+  }) => void;
+  onInspectorToast?: (message: string, variant?: 'info' | 'warning') => void;
+  layoutMode?: LayoutMode;
   // Multi-file preview navigation
   htmlPages?: Array<{ id: string; path: string; name: string }>;
   activeHtmlPageId?: string | null;
@@ -92,6 +108,8 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   compiledSrcDoc,
   sourceMap,
   channelToken,
+  domNonce = null,
+  activeHtmlPath = null,
   previewCodes,
   onRefresh,
   refreshTrigger,
@@ -101,6 +119,8 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   onRuntimeMessage,
   onClearConsole,
   onJumpToLocation,
+  onInspectorToast,
+  layoutMode = 'horizontal',
   htmlPages,
   activeHtmlPageId = null,
   canNavigateBack = false,
@@ -119,26 +139,40 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
 }) => {
   const { settings } = useTheme();
   const isTouch = useIsTouch();
+  const isMobile = useIsMobile();
   const [device, setDevice] = useState<DeviceMode>('desktop');
   const [isConsoleOpen, setIsConsoleOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<'console' | 'issues'>('console');
+  const [drawerTab, setDrawerTab] = useState<'console' | 'issues' | 'dom'>('console');
+  const [drawerHeight, setDrawerHeight] = useState<number>(216);
+  const [isMobileDomOpen, setIsMobileDomOpen] = useState(false);
+  const [localInspectorNotice, setLocalInspectorNotice] = useState<string | null>(null);
+  const [previewPaneHeight, setPreviewPaneHeight] = useState<number>(600);
   const [consoleFilter, setConsoleFilter] = useState<'all' | 'error' | 'warn' | 'log'>('all');
   const [issuesFilter, setIssuesFilter] = useState<'all' | 'html' | 'css'>('all');
   const [reloadKey, setReloadKey] = useState<number>(0);
   const [showReloadToast, setShowReloadToast] = useState<boolean>(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncRefreshNonceRef = useRef<number>(0);
   const lastAppliedSyncAtRef = useRef<number>(0);
 
+  const rootRef = useRef<HTMLDivElement>(null);
   const iframeRef0 = useRef<HTMLIFrameElement>(null);
   const iframeRef1 = useRef<HTMLIFrameElement>(null);
+  const activeIframeRef = useRef<HTMLIFrameElement | null>(null);
   const consoleBottomRef = useRef<HTMLDivElement>(null);
 
   const [slotDocs, setSlotDocs] = useState<[string, string]>(() => [compiledSrcDoc, '']);
+  const [slotNonces, setSlotNonces] = useState<[string | null, string | null]>(() => [
+    domNonce ?? null,
+    null,
+  ]);
   const [slotEpochs, setSlotEpochs] = useState<[number, number]>([0, 0]);
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
   const activeSlotRef = useRef<0 | 1>(0);
   activeSlotRef.current = activeSlot;
+  activeIframeRef.current = activeSlot === 0 ? iframeRef0.current : iframeRef1.current;
+
   const lastManualResetSigRef = useRef<string>(`${reloadKey}:${refreshTrigger}`);
   const lastLoadedTokenRef = useRef<string>(channelToken);
   const pendingTargetRef = useRef<{ slot: 0 | 1; token: string } | null>(null);
@@ -151,10 +185,16 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   previewCodesRef.current = previewCodes;
   const channelTokenRef = useRef(channelToken);
   channelTokenRef.current = channelToken;
+  const activeHtmlPathRef = useRef(activeHtmlPath);
+  activeHtmlPathRef.current = activeHtmlPath;
   const onRuntimeMessageRef = useRef(onRuntimeMessage);
   onRuntimeMessageRef.current = onRuntimeMessage;
   const onNavigateRelativeLinkRef = useRef(onNavigateRelativeLink);
   onNavigateRelativeLinkRef.current = onNavigateRelativeLink;
+  const onJumpToLocationRef = useRef(onJumpToLocation);
+  onJumpToLocationRef.current = onJumpToLocation;
+  const onInspectorToastRef = useRef(onInspectorToast);
+  onInspectorToastRef.current = onInspectorToast;
 
   // Double-buffering iframe: cập nhật nền ở iframe dự phòng rồi hoán đổi khi nạp xong để tránh nháy trắng
   useEffect(() => {
@@ -169,6 +209,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
       lastLoadedTokenRef.current = channelToken;
       setActiveSlot(0);
       setSlotDocs([compiledSrcDoc, '']);
+      setSlotNonces([domNonce ?? null, null]);
       setSlotEpochs(([e0, e1]) => [e0 + 1, e1]);
       return;
     }
@@ -190,6 +231,9 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     setSlotDocs((prev) =>
       standbySlot === 0 ? [compiledSrcDoc, prev[1]] : [prev[0], compiledSrcDoc]
     );
+    setSlotNonces((prev) =>
+      standbySlot === 0 ? [domNonce ?? null, prev[1]] : [prev[0], domNonce ?? null]
+    );
 
     // Dự phòng nếu iframe mất quá lâu để kích hoạt onLoad (ví dụ tài nguyên ngoài chậm)
     const targetToken = channelToken;
@@ -200,7 +244,74 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         setActiveSlot(standbySlot);
       }
     }, 350);
-  }, [compiledSrcDoc, channelToken, reloadKey, refreshTrigger]);
+  }, [compiledSrcDoc, channelToken, domNonce, reloadKey, refreshTrigger]);
+
+  useEffect(() => {
+    activeIframeRef.current = activeSlot === 0 ? iframeRef0.current : iframeRef1.current;
+  }, [activeSlot, slotEpochs, slotDocs]);
+
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateHeight = () => {
+      setPreviewPaneHeight(el.clientHeight || 600);
+    };
+    updateHeight();
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const hideDomInVertical =
+    !isPreviewBodyHidden &&
+    layoutMode === 'vertical' &&
+    !isExpanded &&
+    previewPaneHeight > 0 &&
+    previewPaneHeight < 210;
+
+  useEffect(() => {
+    if (hideDomInVertical && drawerTab === 'dom') {
+      setDrawerTab('console');
+    }
+  }, [hideDomInVertical, drawerTab]);
+
+  const handleInspectorJump = useCallback(
+    (loc: { line: number; col: number }) => {
+      if (isMobile) {
+        setIsMobileDomOpen(false);
+      }
+      onJumpToLocationRef.current?.({
+        tab: 'html',
+        filePath: activeHtmlPathRef.current ?? null,
+        line: loc.line,
+        col: loc.col,
+        selectOpeningTag: true,
+        flashLine: true,
+      });
+    },
+    [isMobile]
+  );
+
+  const handleInspectorJsElement = useCallback(() => {
+    const msg = 'Phần tử này do JavaScript tạo ra, không có dòng HTML tương ứng';
+    if (onInspectorToastRef.current) {
+      onInspectorToastRef.current(msg, 'info');
+      return;
+    }
+    setLocalInspectorNotice(msg);
+    if (localNoticeTimerRef.current) clearTimeout(localNoticeTimerRef.current);
+    localNoticeTimerRef.current = setTimeout(() => {
+      setLocalInspectorNotice(null);
+    }, 2600);
+  }, []);
+
+  const domInspector = usePreviewInspector({
+    iframeRef: activeIframeRef,
+    nonce: slotNonces[activeSlot],
+    isEmpty: isEmptyPreview,
+    onJumpToSource: handleInspectorJump,
+    onJsElement: handleInspectorJsElement,
+  });
 
   useEffect(() => {
     return () => {
@@ -208,10 +319,15 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         clearTimeout(pendingSwapTimerRef.current);
         pendingSwapTimerRef.current = null;
       }
+      if (localNoticeTimerRef.current) {
+        clearTimeout(localNoticeTimerRef.current);
+        localNoticeTimerRef.current = null;
+      }
     };
   }, []);
 
   const handleSlotLoad = (slot: 0 | 1) => {
+    activeIframeRef.current = activeSlotRef.current === 0 ? iframeRef0.current : iframeRef1.current;
     const pending = pendingTargetRef.current;
     if (!pending || pending.slot !== slot) return;
     if (pendingSwapTimerRef.current) {
@@ -389,13 +505,37 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     return staticIssues.filter((i) => i.category === issuesFilter);
   }, [staticIssues, issuesFilter]);
 
-  const handleOpenTab = (targetTab: 'console' | 'issues') => {
+  const handleOpenTab = (targetTab: 'console' | 'issues' | 'dom') => {
     if (isConsoleOpen && drawerTab === targetTab) {
       setIsConsoleOpen(false);
     } else {
       setDrawerTab(targetTab);
       setIsConsoleOpen(true);
     }
+  };
+
+  const handleStartDrawerResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startHeight = drawerHeight;
+    const maxAllowed = Math.max(
+      220,
+      Math.floor((typeof window !== 'undefined' ? window.innerHeight : 800) * 0.65)
+    );
+
+    const onMove = (ev: PointerEvent) => {
+      const delta = startY - ev.clientY;
+      const next = Math.max(136, Math.min(maxAllowed, startHeight + delta));
+      setDrawerHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const handleJumpMessage = (msg: ConsoleMessage) => {
@@ -463,6 +603,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
 
   return (
     <div
+      ref={rootRef}
       className={`flex flex-col w-full overflow-hidden select-none relative bg-transparent text-primary ${
         isPreviewBodyHidden ? 'h-auto' : 'h-full'
       }`}
@@ -472,6 +613,13 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full bg-elevated text-primary border border-default shadow-elevated text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-top-2 duration-150 backdrop-blur-xs pointer-events-none">
           <CheckCircle2 className="w-3.5 h-3.5 text-success" />
           <span>Đã làm mới khung xem trước</span>
+        </div>
+      )}
+
+      {localInspectorNotice && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full bg-elevated text-primary border border-default shadow-elevated text-xs font-medium flex items-center gap-2 pointer-events-none">
+          <Info className="w-3.5 h-3.5 text-accent flex-shrink-0" />
+          <span>{localInspectorNotice}</span>
         </div>
       )}
 
@@ -605,6 +753,22 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
             aria-label="Làm mới xem trước"
           >
             <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Phone DOM Tree Sheet Trigger (< 768px) */}
+          <button
+            type="button"
+            onClick={() => setIsMobileDomOpen((prev) => !prev)}
+            aria-pressed={isMobileDomOpen}
+            aria-label="Cây DOM"
+            className={`md:hidden touch-target px-2 py-1.5 flex items-center justify-center gap-1 rounded-[var(--radius-sm)] border text-[11px] font-medium shadow-xs transition-all cursor-pointer flex-shrink-0 ${
+              isMobileDomOpen
+                ? 'bg-accent-soft text-accent border-[var(--accent-base)]/40'
+                : 'border-default bg-panel hover:bg-elevated text-secondary hover:text-primary'
+            }`}
+          >
+            <GitFork className="w-3.5 h-3.5" />
+            <span>Cây DOM</span>
           </button>
 
           {/* Expand / Collapse Preview button */}
@@ -745,10 +909,10 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         </div>
       )}
 
-      {/* Bottom Console & Static Issues Panel Header */}
+      {/* Bottom Console, Static Issues & Cây DOM Panel Header */}
       <div className="border-t border-subtle select-none transition-colors bg-elevated">
         <div className="touch-target-h min-h-[40px] px-2 sm:px-3 py-1 flex items-center justify-between gap-2 min-w-0">
-          {/* Drawer Mode Tabs: Console | Vấn đề */}
+          {/* Drawer Mode Tabs: Console | Vấn đề | Cây DOM */}
           <div className="touch-gap flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar">
             <button
               type="button"
@@ -797,6 +961,27 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                 {staticIssues.length}
               </span>
             </button>
+
+            {!hideDomInVertical && (
+              <button
+                type="button"
+                onClick={() => handleOpenTab('dom')}
+                aria-expanded={isConsoleOpen && drawerTab === 'dom'}
+                className={`hidden md:flex touch-target-h items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-xs)] text-xs font-medium transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                  isConsoleOpen && drawerTab === 'dom'
+                    ? 'bg-accent-soft text-accent border border-[var(--accent-base)]/40'
+                    : 'text-secondary hover:text-primary hover:bg-[var(--border-subtle)]'
+                }`}
+              >
+                <GitFork className="w-3.5 h-3.5 text-accent flex-shrink-0" />
+                <span>Cây DOM</span>
+                {!isEmptyPreview && domInspector.nodeCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums bg-panel text-muted border border-subtle flex-shrink-0">
+                    {domInspector.nodeCount.toLocaleString('vi-VN')}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
 
           {/* Right controls: Collapse toggle */}
@@ -816,10 +1001,52 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
           </div>
         </div>
 
-        {/* Collapsible Drawer Body */}
+        {/* Collapsible & Resizable Drawer Body */}
         {isConsoleOpen && (
-          <div className="h-44 sm:h-52 max-h-[45dvh] border-t border-subtle flex flex-col font-mono text-xs bg-panel text-primary">
-            {drawerTab === 'console' ? (
+          <div
+            style={{ height: `${drawerHeight}px` }}
+            className="max-h-[65dvh] border-t border-subtle flex flex-col font-mono text-xs bg-panel text-primary relative"
+          >
+            {/* Vertical Resize Handle */}
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Kéo để thay đổi chiều cao bảng dưới"
+              tabIndex={0}
+              onPointerDown={handleStartDrawerResize}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setDrawerHeight((h) => Math.min(480, h + 24));
+                } else if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setDrawerHeight((h) => Math.max(136, h - 24));
+                }
+              }}
+              className="h-1.5 w-full cursor-row-resize flex items-center justify-center hover:bg-accent-soft transition-colors flex-shrink-0 group"
+            >
+              <span className="w-10 h-0.5 rounded-full bg-[var(--border-default)] group-hover:bg-[var(--accent-base)] transition-colors" />
+            </div>
+
+            {drawerTab === 'dom' && !hideDomInVertical ? (
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <DomTreePanel
+                  tree={domInspector.tree}
+                  cut={domInspector.cut}
+                  nodeCount={domInspector.nodeCount}
+                  selectedId={domInspector.selectedId}
+                  selectionSource={domInspector.selectionSource}
+                  hoveredId={domInspector.hoveredId}
+                  inspectMode={domInspector.inspectMode}
+                  isEmpty={isEmptyPreview}
+                  isTouch={isTouch}
+                  onHover={domInspector.hover}
+                  onSelect={domInspector.select}
+                  onToggleInspect={() => domInspector.toggleInspect()}
+                  onRefresh={domInspector.refresh}
+                />
+              </div>
+            ) : drawerTab === 'console' ? (
               <>
                 {/* Console Toolbar with Filter, Global Audit & Clear */}
                 <div className="min-h-[36px] px-3 py-1 border-b border-subtle flex items-center justify-between gap-2 text-[11px] bg-elevated">
@@ -1077,6 +1304,64 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
           </div>
         )}
       </div>
+
+      {/* Phone Bottom Sheet for Cây DOM (< 768px) */}
+      {isMobile && isMobileDomOpen && (
+        domInspector.inspectMode ? (
+          <div
+            role="status"
+            className="md:hidden fixed inset-x-3 bottom-[calc(4.5rem+var(--safe-bottom))] z-[55] px-3 py-2.5 rounded-[var(--radius-lg)] bg-elevated glass-panel border border-[var(--accent-base)]/40 shadow-[var(--shadow-overlay)] flex items-center justify-between gap-2 text-xs"
+          >
+            <span className="font-medium text-primary truncate">
+              Chạm vào phần tử trên trang để chọn
+            </span>
+            <button
+              type="button"
+              onClick={() => domInspector.toggleInspect(false)}
+              className="min-h-[36px] px-3 rounded-[var(--radius-sm)] bg-panel border border-default text-secondary font-medium cursor-pointer flex-shrink-0"
+            >
+              Hủy
+            </button>
+          </div>
+        ) : (
+          <div
+            role="dialog"
+            aria-modal="false"
+            aria-label="Cây DOM"
+            className="md:hidden fixed inset-x-0 bottom-0 z-[55] h-[54dvh] max-h-[75dvh] pb-safe rounded-t-[var(--radius-xl)] border-t border-default bg-elevated glass-panel shadow-[var(--shadow-overlay)] flex flex-col overflow-hidden animate-in slide-in-from-bottom duration-200"
+          >
+            <div className="flex items-center justify-between px-3 py-2 border-b border-subtle flex-shrink-0">
+              <div className="w-8" aria-hidden="true" />
+              <div className="w-10 h-1 rounded-full bg-[var(--border-strong)]" />
+              <button
+                type="button"
+                onClick={() => setIsMobileDomOpen(false)}
+                aria-label="Đóng cây DOM"
+                className="min-w-[44px] min-h-[36px] flex items-center justify-center rounded-[var(--radius-sm)] text-muted hover:text-primary cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <DomTreePanel
+                tree={domInspector.tree}
+                cut={domInspector.cut}
+                nodeCount={domInspector.nodeCount}
+                selectedId={domInspector.selectedId}
+                selectionSource={domInspector.selectionSource}
+                hoveredId={domInspector.hoveredId}
+                inspectMode={domInspector.inspectMode}
+                isEmpty={isEmptyPreview}
+                isTouch={true}
+                onHover={domInspector.hover}
+                onSelect={domInspector.select}
+                onToggleInspect={() => domInspector.toggleInspect()}
+                onRefresh={domInspector.refresh}
+              />
+            </div>
+          </div>
+        )
+      )}
     </div>
   );
 };

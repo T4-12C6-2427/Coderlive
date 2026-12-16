@@ -111,6 +111,7 @@ export interface Project {
   htmlCode: string;
   cssCode?: string;
   jsCode?: string;
+  vfsNodes?: Record<string, VfsNode>;
   isShared?: boolean;
   sharedAt?: string;
   authorEmail?: string;

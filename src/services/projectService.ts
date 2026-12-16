@@ -9,11 +9,13 @@ import {
   query,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { Project } from '../types';
+import { Project, VfsNode } from '../types';
 import { migrateProjectCode } from '../lib/codeCompiler';
 import { formatPublicEmailOrUsername } from '../lib/usernameAuth';
+import { sanitizeVfsNodesMap } from '../lib/vfsUtils';
 
 const GUEST_PROJECTS_KEY = 'coderlive_guest_projects_v1';
+const MAX_PERSONAL_VFS_JSON_BYTES = 850_000;
 
 /**
  * Lấy danh sách dự án của người dùng khách (Guest) từ localStorage
@@ -28,6 +30,7 @@ export function getGuestProjects(): Project[] {
         ...p,
         description: p.description || '',
         languages: p.languages && Array.isArray(p.languages) && p.languages.length > 0 ? p.languages : ['html', 'css', 'js'],
+        vfsNodes: sanitizeVfsNodesMap(p.vfsNodes),
       }));
     }
     return [];
@@ -75,6 +78,7 @@ export async function getUserProjects(userId: string): Promise<Project[]> {
       const data = d.data();
       const migrated = migrateProjectCode(data);
 
+      const sanitizedVfs = sanitizeVfsNodesMap(data.vfsNodes);
       projects.push({
         id: data.id || d.id,
         userId: data.userId || userId,
@@ -84,6 +88,7 @@ export async function getUserProjects(userId: string): Promise<Project[]> {
         htmlCode: migrated.htmlCode,
         cssCode: migrated.cssCode,
         jsCode: migrated.jsCode,
+        ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
         isShared: !!data.isShared,
         sharedAt: data.sharedAt || undefined,
         authorEmail: formatPublicEmailOrUsername(data.authorEmail) || undefined,
@@ -124,6 +129,7 @@ export async function getProject(userId: string, projectId: string): Promise<Pro
     const data = snapshot.data();
     const migrated = migrateProjectCode(data);
 
+    const sanitizedVfs = sanitizeVfsNodesMap(data.vfsNodes);
     return {
       id: data.id || snapshot.id,
       userId: data.userId || userId,
@@ -133,6 +139,7 @@ export async function getProject(userId: string, projectId: string): Promise<Pro
       htmlCode: migrated.htmlCode,
       cssCode: migrated.cssCode,
       jsCode: migrated.jsCode,
+      ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
       isShared: !!data.isShared,
       sharedAt: data.sharedAt || undefined,
       authorEmail: formatPublicEmailOrUsername(data.authorEmail) || undefined,
@@ -167,6 +174,7 @@ export async function getSharedProject(userId: string, projectId: string): Promi
 
     const migrated = migrateProjectCode(data);
 
+    const sanitizedVfs = sanitizeVfsNodesMap(data.vfsNodes);
     return {
       id: data.id || snapshot.id,
       userId: data.userId || userId,
@@ -176,6 +184,7 @@ export async function getSharedProject(userId: string, projectId: string): Promi
       htmlCode: migrated.htmlCode,
       cssCode: migrated.cssCode,
       jsCode: migrated.jsCode,
+      ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
       isShared: true,
       sharedAt: data.sharedAt || undefined,
       authorEmail: formatPublicEmailOrUsername(data.authorEmail) || undefined,
@@ -201,12 +210,14 @@ export async function saveProject(
     htmlCode: string;
     cssCode?: string;
     jsCode?: string;
+    vfsNodes?: Record<string, VfsNode>;
     isShared?: boolean;
     authorEmail?: string;
   }
 ): Promise<Project> {
   const projectId = projectData.id || generateProjectId();
   const now = new Date().toISOString();
+  const sanitizedVfs = sanitizeVfsNodesMap(projectData.vfsNodes);
 
   const project: Project = {
     id: projectId,
@@ -217,6 +228,7 @@ export async function saveProject(
     htmlCode: projectData.htmlCode || '',
     cssCode: projectData.cssCode || '',
     jsCode: projectData.jsCode || '',
+    ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
     isShared: !!projectData.isShared,
     authorEmail: formatPublicEmailOrUsername(projectData.authorEmail) || undefined,
     createdAt: now,
@@ -242,6 +254,9 @@ export async function saveProject(
   }
 
   if (!db) throw new Error('Cơ sở dữ liệu Firestore chưa được kết nối');
+  if (sanitizedVfs && JSON.stringify(sanitizedVfs).length > MAX_PERSONAL_VFS_JSON_BYTES) {
+    throw new Error('Tổng dung lượng tệp dự án vượt quá giới hạn lưu trữ đám mây (~850 KB).');
+  }
   const docPath = `users/${userId}/projects/${projectId}`;
 
   try {
@@ -261,14 +276,16 @@ export async function saveProject(
 }
 
 /**
- * Cập nhật một phần dự án (HTML, CSS, JS, tiêu đề, mô tả, ngôn ngữ, trạng thái chia sẻ)
+ * Cập nhật một phần dự án (HTML, CSS, JS, cấu trúc nhiều tệp, tiêu đề, mô tả, ngôn ngữ, trạng thái chia sẻ)
  */
 export async function updateProject(
   userId: string,
   projectId: string,
-  updates: Partial<Pick<Project, 'title' | 'description' | 'languages' | 'htmlCode' | 'cssCode' | 'jsCode' | 'isShared' | 'sharedAt' | 'authorEmail'>>
+  updates: Partial<Pick<Project, 'title' | 'description' | 'languages' | 'htmlCode' | 'cssCode' | 'jsCode' | 'vfsNodes' | 'isShared' | 'sharedAt' | 'authorEmail'>>
 ): Promise<void> {
   const now = new Date().toISOString();
+  const sanitizedVfs =
+    updates.vfsNodes !== undefined ? sanitizeVfsNodesMap(updates.vfsNodes) : undefined;
 
   // If user is guest, update localStorage
   if (!userId || userId === 'guest') {
@@ -278,6 +295,7 @@ export async function updateProject(
       list[existingIdx] = {
         ...list[existingIdx],
         ...updates,
+        ...(updates.vfsNodes !== undefined ? { vfsNodes: sanitizedVfs } : {}),
         title: updates.title !== undefined ? updates.title.trim() : list[existingIdx].title,
         description: updates.description !== undefined ? updates.description.trim() : list[existingIdx].description,
         languages: updates.languages !== undefined ? updates.languages : list[existingIdx].languages,
@@ -289,12 +307,16 @@ export async function updateProject(
   }
 
   if (!db) throw new Error('Cơ sở dữ liệu Firestore chưa được kết nối');
+  if (sanitizedVfs && JSON.stringify(sanitizedVfs).length > MAX_PERSONAL_VFS_JSON_BYTES) {
+    throw new Error('Tổng dung lượng tệp dự án vượt quá giới hạn lưu trữ đám mây (~850 KB).');
+  }
   const docPath = `users/${userId}/projects/${projectId}`;
 
   try {
     const docRef = doc(db, 'users', userId, 'projects', projectId);
     const payload: Record<string, any> = {
       ...updates,
+      ...(updates.vfsNodes !== undefined ? { vfsNodes: sanitizedVfs } : {}),
       updatedAt: now,
     };
     if (payload.title !== undefined) {
@@ -354,6 +376,7 @@ export async function forkProject(
     htmlCode: sourceProject.htmlCode,
     cssCode: sourceProject.cssCode,
     jsCode: sourceProject.jsCode,
+    vfsNodes: sourceProject.vfsNodes,
     authorEmail: targetEmail,
     isShared: false,
   });

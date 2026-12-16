@@ -23,6 +23,10 @@ import { Modal } from './ui/Modal';
 import { Button } from './ui/Button';
 import { Badge } from './ui/Badge';
 import { Tooltip } from './ui/Feedback';
+import {
+  buildInspectablePreviewDocument,
+  getInspectorThemeColors,
+} from '../lib/domInspectorRuntime';
 
 export interface TemplatePreviewModalProps {
   template: CodeTemplate | null;
@@ -42,27 +46,22 @@ type CodeTab = 'html' | 'css' | 'js';
 function buildFullPreviewSrcDoc(template: CodeTemplate): string {
   const html = template.htmlCode || '';
   const css = template.cssCode || '';
-  const js = template.jsCode || '';
+  const rawJs = template.jsCode || '';
+  const wrappedJs = rawJs.trim()
+    ? `try {\n${rawJs}\n} catch (err) {\n  console.error(err);\n}`
+    : '';
+  const colors = getInspectorThemeColors();
 
-  return `<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <style>html { background-color: #ffffff; }</style>
-  <style>${css}</style>
-</head>
-<body>
-${html}
-<script>
-try {
-  ${js}
-} catch (err) {
-  console.error(err);
-}
-</script>
-</body>
-</html>`;
+  return buildInspectablePreviewDocument({
+    html,
+    css,
+    js: wrappedJs,
+    title: template.name || 'Xem trước mẫu',
+    accent: colors.accent,
+    accentSoft: colors.accentSoft,
+    onAccent: colors.onAccent,
+    headExtra: '<style data-cl-skip="1">html { background-color: #ffffff; }</style>',
+  }).srcDoc;
 }
 
 export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({

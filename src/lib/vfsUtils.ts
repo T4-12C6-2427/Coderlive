@@ -41,6 +41,13 @@ export function isHtmlFileName(fileName: string): boolean {
   return lower.endsWith('.html') || lower.endsWith('.htm');
 }
 
+export function hasExplicitFileExtension(fileName: string): boolean {
+  const cleaned = (fileName || '').trim();
+  if (!cleaned || cleaned.endsWith('.')) return false;
+  const lastDot = cleaned.lastIndexOf('.');
+  return lastDot > 0 && lastDot < cleaned.length - 1;
+}
+
 export function getDefaultFileContent(fileName: string): string {
   const lang = getFileLanguageFromName(fileName);
   const title = fileName.replace(/\.[^.]+$/, '') || 'Trang mới';
@@ -464,6 +471,22 @@ export function pickPrimaryJsFile(nodes: Record<string, VfsNode>): VfsNode | nul
     jsFiles.find((f) => f.path.toLowerCase() === 'script.js') ||
     jsFiles.find((f) => f.path.toLowerCase() === 'main.js');
   return preferred ? preferred.node : jsFiles[0].node;
+}
+
+export function extractCanonicalTabCodesFromVfs(workspace: VfsWorkspaceState): {
+  htmlCode: string;
+  cssCode: string;
+  jsCode: string;
+} {
+  const htmlNode = pickPrimaryHtmlFile(workspace.nodes);
+  const cssNode = pickPrimaryCssFile(workspace.nodes);
+  const jsNode = pickPrimaryJsFile(workspace.nodes);
+
+  return {
+    htmlCode: htmlNode?.content ?? '',
+    cssCode: cssNode?.content ?? '',
+    jsCode: jsNode?.content ?? '',
+  };
 }
 
 export function extractLegacyTabCodesFromVfs(workspace: VfsWorkspaceState): {
@@ -1091,6 +1114,107 @@ export function saveVfsWorkspace(storageKey: string | null, state: VfsWorkspaceS
   } catch {
     // Ignore localStorage quota errors
   }
+}
+
+export function sanitizeVfsNodesMap(rawNodes: unknown): Record<string, VfsNode> | undefined {
+  if (!rawNodes || typeof rawNodes !== 'object') return undefined;
+  const nodes: Record<string, VfsNode> = {};
+  for (const [id, val] of Object.entries(rawNodes as Record<string, unknown>)) {
+    if (!val || typeof val !== 'object') continue;
+    const node = val as Partial<VfsNode>;
+    if (!node.id || !node.name || (node.type !== 'file' && node.type !== 'folder')) continue;
+    const cleanNode: VfsNode = {
+      id: String(node.id),
+      name: String(node.name),
+      type: node.type,
+      parentId: node.parentId ? String(node.parentId) : null,
+      createdAt: typeof node.createdAt === 'number' ? node.createdAt : Date.now(),
+      updatedAt: typeof node.updatedAt === 'number' ? node.updatedAt : Date.now(),
+    };
+    if (node.type === 'file') {
+      cleanNode.content = String(node.content ?? '');
+    }
+    nodes[id] = cleanNode;
+  }
+
+  if (Object.keys(nodes).length === 0) return undefined;
+
+  for (const node of Object.values(nodes)) {
+    if (node.parentId && (!nodes[node.parentId] || nodes[node.parentId].type !== 'folder')) {
+      node.parentId = null;
+    }
+  }
+
+  return nodes;
+}
+
+export function getVfsNodesSignature(nodes: Record<string, VfsNode> | undefined | null): string {
+  if (!nodes) return 'empty';
+  const keys = Object.keys(nodes).sort();
+  if (keys.length === 0) return 'empty';
+  return JSON.stringify(
+    keys.map((key) => {
+      const n = nodes[key];
+      return [
+        n.id,
+        n.type,
+        n.name,
+        n.parentId ?? null,
+        n.type === 'file' ? String(n.content ?? '') : null,
+      ];
+    })
+  );
+}
+
+export function getMaxVfsNodeUpdatedAt(nodes: Record<string, VfsNode> | undefined | null): number {
+  if (!nodes) return 0;
+  let max = 0;
+  for (const node of Object.values(nodes)) {
+    if (typeof node.updatedAt === 'number' && node.updatedAt > max) {
+      max = node.updatedAt;
+    }
+  }
+  return max;
+}
+
+export function createVfsWorkspaceFromNodes(
+  rawNodes: Record<string, VfsNode>,
+  options?: { isExplorerOpen?: boolean }
+): VfsWorkspaceState {
+  const sanitized = sanitizeVfsNodesMap(rawNodes);
+  if (!sanitized) {
+    return createVfsFromTabCodes('', '', '', options);
+  }
+  const primaryHtml = pickPrimaryHtmlFile(sanitized);
+  const primaryCss = pickPrimaryCssFile(sanitized);
+  const primaryJs = pickPrimaryJsFile(sanitized);
+  const allFiles = listAllFiles(sanitized);
+  const openFileIds: string[] = [];
+  for (const candidate of [primaryHtml, primaryCss, primaryJs, allFiles[0]?.node]) {
+    if (candidate && !openFileIds.includes(candidate.id)) {
+      openFileIds.push(candidate.id);
+    }
+  }
+  const activeFileId = primaryHtml?.id || openFileIds[0] || null;
+  const expandedFolderIds: Record<string, boolean> = {};
+  for (const fid of openFileIds) {
+    let cursor = sanitized[fid]?.parentId;
+    const seen = new Set<string>();
+    while (cursor && sanitized[cursor]?.type === 'folder' && !seen.has(cursor)) {
+      seen.add(cursor);
+      expandedFolderIds[cursor] = true;
+      cursor = sanitized[cursor].parentId;
+    }
+  }
+  return {
+    version: 1,
+    nodes: sanitized,
+    activeFileId,
+    openFileIds,
+    expandedFolderIds,
+    activePreviewHtmlId: primaryHtml?.id || null,
+    isExplorerOpen: options?.isExplorerOpen ?? true,
+  };
 }
 
 export function isVfsWorkspaceEmpty(workspace: VfsWorkspaceState): boolean {

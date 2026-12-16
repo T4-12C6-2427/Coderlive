@@ -29,6 +29,7 @@
         "htmlCode": { "type": "string", "maxLength": 500000 },
         "cssCode": { "type": "string", "maxLength": 200000 },
         "jsCode": { "type": "string", "maxLength": 200000 },
+        "vfsNodes": { "type": "object" },
         "isShared": { "type": "boolean" },
         "sharedAt": { "type": "string" },
         "authorEmail": { "type": "string" },

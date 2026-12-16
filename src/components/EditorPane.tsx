@@ -1,10 +1,10 @@
-import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import CodeMirror from '@uiw/react-codemirror';
+import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
+import CodeMirror, { getDefaultExtensions } from '@uiw/react-codemirror';
 import { html } from '@codemirror/lang-html';
 import { css } from '@codemirror/lang-css';
 import { javascript } from '@codemirror/lang-javascript';
 import { Decoration, DecorationSet, EditorView, keymap } from '@codemirror/view';
-import { Prec, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
+import { EditorState, Extension, Prec, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { yCollab, ySyncAnnotation, ySyncFacet, yUndoManagerKeymap } from 'y-codemirror.next';
 import * as Y from 'yjs';
 import { AlignLeft, Eye, FolderOpen, FolderTree, Loader2, Lock, Maximize2, MessageSquare, Minimize2, PanelLeftOpen, Plus, Redo2, Undo2, X } from 'lucide-react';
@@ -18,6 +18,7 @@ import {
   VfsNodeType,
   VfsWorkspaceState,
 } from '../types';
+import { EditOpKind } from '../lib/replay/timelineEngine';
 import { useTheme } from '../contexts/ThemeContext';
 import { useIsMobile, useIsTouch } from '../hooks/useViewport';
 import { getHiddenLanguages } from '../lib/editorWorkspaceUtils';
@@ -213,6 +214,127 @@ const EditorStatsDisplay: React.FC<{
   );
 });
 
+interface CollabCodeMirrorSurfaceProps {
+  yText: Y.Text | null;
+  theme: 'light' | 'dark';
+  extensions: Extension[];
+  readOnly: boolean;
+  lineNumbers: boolean;
+  onCreateEditor: (view: EditorView) => void;
+  onDestroyEditor: (view: EditorView) => void;
+}
+
+const CollabCodeMirrorSurface: React.FC<CollabCodeMirrorSurfaceProps> = ({
+  yText,
+  theme,
+  extensions,
+  readOnly,
+  lineNumbers,
+  onCreateEditor,
+  onDestroyEditor,
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const initialYTextRef = useRef(yText);
+  const onCreateEditorRef = useRef(onCreateEditor);
+  onCreateEditorRef.current = onCreateEditor;
+  const onDestroyEditorRef = useRef(onDestroyEditor);
+  onDestroyEditorRef.current = onDestroyEditor;
+  const hasReconfigureMountedRef = useRef(false);
+
+  const dimensionTheme = useMemo(
+    () =>
+      EditorView.theme({
+        '&': { height: '100%' },
+        '& .cm-scroller': { height: '100% !important' },
+      }),
+    []
+  );
+
+  const fullExtensions = useMemo(() => {
+    const defaults = getDefaultExtensions({
+      theme,
+      editable: !readOnly,
+      readOnly,
+      indentWithTab: true,
+      basicSetup: {
+        lineNumbers,
+        highlightActiveLineGutter: true,
+        highlightSpecialChars: true,
+        history: false,
+        foldGutter: true,
+        drawSelection: true,
+        dropCursor: true,
+        allowMultipleSelections: true,
+        indentOnInput: true,
+        syntaxHighlighting: true,
+        bracketMatching: true,
+        closeBrackets: true,
+        autocompletion: true,
+        rectangularSelection: true,
+        crosshairCursor: true,
+        highlightActiveLine: true,
+        highlightSelectionMatches: true,
+        closeBracketsKeymap: true,
+        defaultKeymap: true,
+        searchKeymap: true,
+        historyKeymap: false,
+        foldKeymap: true,
+        completionKeymap: true,
+        lintKeymap: true,
+        tabSize: 2,
+      },
+    });
+    return [dimensionTheme, ...defaults, ...extensions];
+  }, [dimensionTheme, theme, readOnly, lineNumbers, extensions]);
+
+  const fullExtensionsRef = useRef(fullExtensions);
+  fullExtensionsRef.current = fullExtensions;
+
+  useLayoutEffect(() => {
+    const parent = containerRef.current;
+    if (!parent) return;
+
+    const initialDoc = initialYTextRef.current ? initialYTextRef.current.toString() : '';
+    const state = EditorState.create({
+      doc: initialDoc,
+      extensions: fullExtensionsRef.current,
+    });
+    const view = new EditorView({
+      state,
+      parent,
+    });
+    viewRef.current = view;
+    onCreateEditorRef.current(view);
+
+    return () => {
+      onDestroyEditorRef.current(view);
+      view.destroy();
+      if (viewRef.current === view) {
+        viewRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasReconfigureMountedRef.current) {
+      hasReconfigureMountedRef.current = true;
+      return;
+    }
+    const view = viewRef.current;
+    if (!view) return;
+    try {
+      view.dispatch({
+        effects: StateEffect.reconfigure.of(fullExtensions),
+      });
+    } catch {
+      // Ignore if editor view was just destroyed
+    }
+  }, [fullExtensions]);
+
+  return <div ref={containerRef} className="h-full font-mono" />;
+};
+
 interface EditorPaneProps {
   activeTab: EditorTab;
   onTabChange: (tab: EditorTab) => void;
@@ -235,6 +357,7 @@ interface EditorPaneProps {
   onToggleExpand?: () => void;
   focusNonce?: number;
   closeMenusNonce?: number;
+  projectScopeId?: string;
   // Collaborative CRDT bindings
   collabProjectId?: string;
   collabYDoc?: Y.Doc | null;
@@ -251,7 +374,15 @@ interface EditorPaneProps {
   followingUser?: PresenceUser | null;
   onStopFollowing?: () => void;
   jumpTarget?: { uid: string; tab: EditorTab; nonce: number } | null;
-  cursorJumpTarget?: { tab: EditorTab; filePath?: string | null; line: number; col?: number; nonce: number } | null;
+  cursorJumpTarget?: {
+    tab: EditorTab;
+    filePath?: string | null;
+    line: number;
+    col?: number;
+    nonce: number;
+    selectOpeningTag?: boolean;
+    flashLine?: boolean;
+  } | null;
   appliedHighlightTarget?: {
     tab: EditorTab;
     ranges: Array<{ fromLine: number; toLine: number }>;
@@ -261,6 +392,7 @@ interface EditorPaneProps {
   onLocalCursorChange?: (tab: EditorTab, anchor: number, head: number) => void;
   onLocalTyping?: (tab: EditorTab) => void;
   onLocalInteraction?: () => void;
+  onEditorEditKind?: (kind: EditOpKind, tab?: EditorTab) => void;
   // Stage 4: Privacy, IME composition & Line Comments
   hideRemoteCursors?: boolean;
   onCompositionChange?: (isComposing: boolean) => void;
@@ -324,6 +456,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onToggleExpand,
   focusNonce = 0,
   closeMenusNonce = 0,
+  projectScopeId = 'scratch',
   collabProjectId,
   collabYDoc = null,
   collabSyncReady = false,
@@ -342,6 +475,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onLocalCursorChange,
   onLocalTyping,
   onLocalInteraction,
+  onEditorEditKind,
   hideRemoteCursors = false,
   onCompositionChange,
   lineComments = [],
@@ -392,6 +526,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   const lastJumpNonceRef = useRef<number>(0);
   const lastCursorJumpNonceRef = useRef<number>(0);
   const lastAppliedHighlightNonceRef = useRef<number>(0);
+  const cursorFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (closeMenusNonce <= 0) return;
@@ -461,6 +596,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onLocalTypingRef.current = onLocalTyping;
   const onLocalInteractionRef = useRef(onLocalInteraction);
   onLocalInteractionRef.current = onLocalInteraction;
+  const onEditorEditKindRef = useRef(onEditorEditKind);
+  onEditorEditKindRef.current = onEditorEditKind;
   const onCompositionChangeRef = useRef(onCompositionChange);
   onCompositionChangeRef.current = onCompositionChange;
   const onFormatCodeRef = useRef(onFormatCode);
@@ -705,6 +842,56 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         },
       ])
     );
+    const syntaxLanguageModeRefTab: EditorTab | undefined =
+      syntaxLanguageMode === 'css'
+        ? 'css'
+        : syntaxLanguageMode === 'js'
+        ? 'js'
+        : syntaxLanguageMode === 'html'
+        ? 'html'
+        : undefined;
+
+    list.push(
+      EditorView.updateListener.of((update) => {
+        if (!update.docChanged || isReadOnlyRef.current || isCollabModeRef.current) return;
+        const cb = onEditorEditKindRef.current;
+        if (!cb) return;
+        const targetTab = syntaxLanguageModeRefTab ?? activeTabRef.current;
+        for (const tr of update.transactions) {
+          if (!tr.docChanged || tr.annotation(ySyncAnnotation)) continue;
+          if (tr.isUserEvent('input.paste')) {
+            cb('paste', targetTab);
+            return;
+          }
+          if (tr.isUserEvent('input.drop')) {
+            cb('drop', targetTab);
+            return;
+          }
+          if (tr.isUserEvent('input.complete')) {
+            cb('tool', targetTab);
+            return;
+          }
+          if (tr.isUserEvent('input.type')) {
+            cb('type', targetTab);
+            return;
+          }
+        }
+      }),
+      EditorView.domEventHandlers({
+        paste: () => {
+          if (!isReadOnlyRef.current && !isCollabModeRef.current) {
+            onEditorEditKindRef.current?.('paste', syntaxLanguageModeRefTab ?? activeTabRef.current);
+          }
+          return false;
+        },
+        drop: () => {
+          if (!isReadOnlyRef.current && !isCollabModeRef.current) {
+            onEditorEditKindRef.current?.('drop', syntaxLanguageModeRefTab ?? activeTabRef.current);
+          }
+          return false;
+        },
+      })
+    );
     list.push(jumpHighlightExt.field);
     return list;
   }, [
@@ -724,8 +911,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       ? `collab:${collabProjectId}:${activeVfsNode?.id || 'none'}`
       : `collab:${collabProjectId}:${activeTab}`
     : useVfsEditor
-    ? `vfs:${activeVfsNode?.id || 'none'}`
-    : 'personal-editor';
+    ? `vfs:${projectScopeId}:${activeVfsNode?.id || 'none'}`
+    : `personal-editor:${projectScopeId}`;
 
   // Xóa ref view cũ khi đổi editorKey
   useEffect(() => {
@@ -958,23 +1145,79 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     scrollToSessionPosition,
   ]);
 
-  const applyCursorJump = useCallback((view: EditorView, line: number, col?: number) => {
-    try {
-      const safeLine = Math.max(1, Math.min(line, view.state.doc.lines));
-      const docLine = view.state.doc.line(safeLine);
-      const safeCol = Math.max(1, col ?? 1);
-      const pos = Math.min(docLine.from + (safeCol - 1), docLine.to);
-      view.dispatch({
-        selection: { anchor: pos, head: pos },
-        effects: EditorView.scrollIntoView(pos, { y: 'center' }),
-      });
-      view.focus();
-    } catch {
-      // Bỏ qua nếu tài liệu vừa thay đổi
-    }
+  useEffect(() => {
+    return () => {
+      if (cursorFlashTimerRef.current) {
+        clearTimeout(cursorFlashTimerRef.current);
+        cursorFlashTimerRef.current = null;
+      }
+    };
   }, []);
 
-  // Nhảy tới đúng tab/tệp, dòng và cột khi người dùng bấm vào thông báo lỗi / vấn đề
+  const applyCursorJump = useCallback(
+    (
+      view: EditorView,
+      line: number,
+      col?: number,
+      options?: { selectOpeningTag?: boolean; flashLine?: boolean }
+    ) => {
+      try {
+        const safeLine = Math.max(1, Math.min(line, view.state.doc.lines));
+        const docLine = view.state.doc.line(safeLine);
+        const safeCol = Math.max(1, col ?? 1);
+        const pos = Math.min(docLine.from + (safeCol - 1), docLine.to);
+
+        let headPos = pos;
+        if (options?.selectOpeningTag) {
+          const docText = view.state.doc.toString();
+          if (docText.charCodeAt(pos) === 60 /* '<' */) {
+            let quote = 0;
+            let p = pos + 1;
+            const limit = Math.min(docText.length, pos + 4096);
+            while (p < limit) {
+              const ch = docText.charCodeAt(p);
+              if (quote) {
+                if (ch === quote) quote = 0;
+              } else if (ch === 34 /* '"' */ || ch === 39 /* "'" */) {
+                quote = ch;
+              } else if (ch === 62 /* '>' */) {
+                headPos = p + 1;
+                break;
+              }
+              p++;
+            }
+          }
+        }
+
+        const effects: any[] = [EditorView.scrollIntoView(pos, { y: 'center' })];
+        if (options?.flashLine) {
+          effects.push(jumpHighlightExt.setLinesEffect.of([{ fromLine: safeLine, toLine: safeLine }]));
+          if (cursorFlashTimerRef.current) {
+            clearTimeout(cursorFlashTimerRef.current);
+          }
+          cursorFlashTimerRef.current = setTimeout(() => {
+            cursorFlashTimerRef.current = null;
+            if (editorViewRef.current === view) {
+              try {
+                view.dispatch({ effects: jumpHighlightExt.setLinesEffect.of([]) });
+              } catch {}
+            }
+          }, 1400);
+        }
+
+        view.dispatch({
+          selection: { anchor: pos, head: headPos },
+          effects,
+        });
+        view.focus();
+      } catch {
+        // Bỏ qua nếu tài liệu vừa thay đổi
+      }
+    },
+    [jumpHighlightExt]
+  );
+
+  // Nhảy tới đúng tab/tệp, dòng và cột khi người dùng bấm vào thông báo lỗi / vấn đề / Cây DOM
   useEffect(() => {
     if (!cursorJumpTarget) return;
     if (useVfsEditor) {
@@ -991,7 +1234,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     lastCursorJumpNonceRef.current = cursorJumpTarget.nonce;
     const rafId = requestAnimationFrame(() => {
       if (editorViewRef.current === view) {
-        applyCursorJump(view, cursorJumpTarget.line, cursorJumpTarget.col);
+        applyCursorJump(view, cursorJumpTarget.line, cursorJumpTarget.col, {
+          selectOpeningTag: cursorJumpTarget.selectOpeningTag,
+          flashLine: cursorJumpTarget.flashLine,
+        });
       }
     });
     return () => cancelAnimationFrame(rafId);
@@ -1081,7 +1327,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         lastCursorJumpNonceRef.current = cursorJumpTarget.nonce;
         requestAnimationFrame(() => {
           if (editorViewRef.current === view) {
-            applyCursorJump(view, cursorJumpTarget.line, cursorJumpTarget.col);
+            applyCursorJump(view, cursorJumpTarget.line, cursorJumpTarget.col, {
+              selectOpeningTag: cursorJumpTarget.selectOpeningTag,
+              flashLine: cursorJumpTarget.flashLine,
+            });
           }
         });
       } else if (
@@ -1106,6 +1355,12 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     [isCollabEditorReady, activeTab, useVfsEditor, activeVfsPath, collabYDoc, activeCollabYText, cursorJumpTarget, applyCursorJump, autoFocusDesktop, isReadOnly, isTouch, isMobile]
   );
 
+  const handleEditorDestroyed = useCallback((destroyedView: EditorView) => {
+    if (editorViewRef.current === destroyedView) {
+      editorViewRef.current = null;
+    }
+  }, []);
+
   // Current code and change handler (VFS / personal mode + stats)
   const currentCode = useMemo(() => {
     if (useVfsEditor) {
@@ -1122,25 +1377,40 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     }
   }, [useVfsEditor, activeVfsNode, activeTab, htmlCode, cssCode, jsCode]);
 
-  const handleCodeChange = (val: string) => {
-    if (isReadOnly || isCollabMode) return;
-    if (useVfsEditor && activeVfsNode && onVfsCodeChange) {
-      onVfsCodeChange(activeVfsNode.id, val);
+  const isCollabModeRef = useRef(isCollabMode);
+  isCollabModeRef.current = isCollabMode;
+  const useVfsEditorRef = useRef(useVfsEditor);
+  useVfsEditorRef.current = useVfsEditor;
+  const activeVfsFileIdRef = useRef(activeVfsFileId);
+  activeVfsFileIdRef.current = activeVfsFileId;
+  const onVfsCodeChangeRef = useRef(onVfsCodeChange);
+  onVfsCodeChangeRef.current = onVfsCodeChange;
+  const onHtmlChangeRef = useRef(onHtmlChange);
+  onHtmlChangeRef.current = onHtmlChange;
+  const onCssChangeRef = useRef(onCssChange);
+  onCssChangeRef.current = onCssChange;
+  const onJsChangeRef = useRef(onJsChange);
+  onJsChangeRef.current = onJsChange;
+
+  const handleCodeChange = useCallback((val: string) => {
+    if (isReadOnlyRef.current || isCollabModeRef.current) return;
+    if (useVfsEditorRef.current && activeVfsFileIdRef.current && onVfsCodeChangeRef.current) {
+      onVfsCodeChangeRef.current(activeVfsFileIdRef.current, val);
       return;
     }
-    switch (activeTab) {
+    switch (activeTabRef.current) {
       case 'css':
-        onCssChange(val);
+        onCssChangeRef.current(val);
         break;
       case 'js':
-        onJsChange(val);
+        onJsChangeRef.current(val);
         break;
       case 'html':
       default:
-        onHtmlChange(val);
+        onHtmlChangeRef.current(val);
         break;
     }
-  };
+  }, []);
 
   // Danh sách bình luận cho tab hiện tại, neo lại dòng theo Yjs RelativePosition (không phụ thuộc state code từng phím)
   const resolvedTabComments: ResolvedLineCommentItem[] = useMemo(() => {
@@ -1755,45 +2025,58 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             </div>
           ) : (
             <div className="flex-1 min-h-0 overflow-hidden">
-              <CodeMirror
-                key={editorKey}
-                value={isCollabEditorReady ? undefined : currentCode}
-                height="100%"
-                theme={settings.mode === 'dark' ? 'dark' : 'light'}
-                extensions={activeExtensions}
-                onCreateEditor={handleEditorCreated}
-                onChange={isCollabEditorReady ? undefined : handleCodeChange}
-                readOnly={isReadOnly}
-                editable={!isReadOnly}
-                basicSetup={{
-                  lineNumbers: settings.editorLineNumbers,
-                  highlightActiveLineGutter: true,
-                  highlightSpecialChars: true,
-                  history: !isCollabEditorReady,
-                  foldGutter: true,
-                  drawSelection: true,
-                  dropCursor: true,
-                  allowMultipleSelections: true,
-                  indentOnInput: true,
-                  syntaxHighlighting: true,
-                  bracketMatching: true,
-                  closeBrackets: true,
-                  autocompletion: true,
-                  rectangularSelection: true,
-                  crosshairCursor: true,
-                  highlightActiveLine: true,
-                  highlightSelectionMatches: true,
-                  closeBracketsKeymap: true,
-                  defaultKeymap: true,
-                  searchKeymap: true,
-                  historyKeymap: !isCollabEditorReady,
-                  foldKeymap: true,
-                  completionKeymap: true,
-                  lintKeymap: true,
-                  tabSize: 2,
-                }}
-                className="h-full font-mono"
-              />
+              {isCollabEditorReady ? (
+                <CollabCodeMirrorSurface
+                  key={editorKey}
+                  yText={activeCollabYText}
+                  theme={settings.mode === 'dark' ? 'dark' : 'light'}
+                  extensions={activeExtensions}
+                  readOnly={isReadOnly}
+                  lineNumbers={settings.editorLineNumbers}
+                  onCreateEditor={handleEditorCreated}
+                  onDestroyEditor={handleEditorDestroyed}
+                />
+              ) : (
+                <CodeMirror
+                  key={editorKey}
+                  value={currentCode}
+                  height="100%"
+                  theme={settings.mode === 'dark' ? 'dark' : 'light'}
+                  extensions={activeExtensions}
+                  onCreateEditor={handleEditorCreated}
+                  onChange={handleCodeChange}
+                  readOnly={isReadOnly}
+                  editable={!isReadOnly}
+                  basicSetup={{
+                    lineNumbers: settings.editorLineNumbers,
+                    highlightActiveLineGutter: true,
+                    highlightSpecialChars: true,
+                    history: true,
+                    foldGutter: true,
+                    drawSelection: true,
+                    dropCursor: true,
+                    allowMultipleSelections: true,
+                    indentOnInput: true,
+                    syntaxHighlighting: true,
+                    bracketMatching: true,
+                    closeBrackets: true,
+                    autocompletion: true,
+                    rectangularSelection: true,
+                    crosshairCursor: true,
+                    highlightActiveLine: true,
+                    highlightSelectionMatches: true,
+                    closeBracketsKeymap: true,
+                    defaultKeymap: true,
+                    searchKeymap: true,
+                    historyKeymap: true,
+                    foldKeymap: true,
+                    completionKeymap: true,
+                    lintKeymap: true,
+                    tabSize: 2,
+                  }}
+                  className="h-full font-mono"
+                />
+              )}
             </div>
           )}
         </div>

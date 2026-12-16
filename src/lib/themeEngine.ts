@@ -1510,6 +1510,7 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   collabHideOwnCursor: false,
   collabChatSound: false,
   fpsCorner: 'bottom-right',
+  recordTypingHistory: true,
 };
 
 export const STORAGE_KEY_THEME_SETTINGS = 'coderlive_theme_settings_v2';

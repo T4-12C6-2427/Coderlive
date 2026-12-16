@@ -227,6 +227,7 @@ export class CollabProvider {
   private syncState: CollabSyncState = 'connecting';
 
   private pendingUpdates: Uint8Array[] = [];
+  private inFlightBatch: Uint8Array[] = [];
   private seenUpdateDocIds = new Set<string>();
   private knownServerUpdateIds = new Set<string>();
   private knownUpdateCreatedAt = new Map<string, string>();
@@ -1082,14 +1083,18 @@ export class CollabProvider {
   private saveOfflineQueueSync(): void {
     if (typeof localStorage === 'undefined') return;
     try {
-      if (this.pendingUpdates.length === 0) {
+      const combined =
+        this.inFlightBatch.length > 0
+          ? [...this.inFlightBatch, ...this.pendingUpdates]
+          : this.pendingUpdates;
+      if (combined.length === 0) {
         localStorage.removeItem(this.offlineQueueStorageKey);
         return;
       }
       const merged =
-        this.pendingUpdates.length === 1
-          ? this.pendingUpdates[0]
-          : Y.mergeUpdates(this.pendingUpdates);
+        combined.length === 1
+          ? combined[0]
+          : Y.mergeUpdates(combined);
       const b64 = uint8ToBase64(merged);
       if (b64.length <= MAX_SNAPSHOT_BASE64_LENGTH) {
         localStorage.setItem(this.offlineQueueStorageKey, b64);
@@ -1695,6 +1700,9 @@ export class CollabProvider {
     if (updateBase64.length > MAX_CHUNK_BASE64_LENGTH) {
       const fullCheckBase64 = uint8ToBase64(Y.encodeStateAsUpdate(this.ydoc));
       if (fullCheckBase64.length > MAX_SNAPSHOT_BASE64_LENGTH) {
+        this.pendingUpdates.unshift(merged);
+        this.metrics.pendingLocalUpdates = this.pendingUpdates.length;
+        this.saveOfflineQueueSync();
         this.isFlushing = false;
         this.setSyncState('error');
         if (!this.hasEmittedSizeExceeded) {
@@ -1705,9 +1713,12 @@ export class CollabProvider {
         }
         return;
       }
-      this.isFlushing = false;
+      this.inFlightBatch = [merged];
       this.saveOfflineQueueSync();
+      this.isFlushing = false;
       await this.compactUpdates();
+      this.inFlightBatch = [];
+      this.saveOfflineQueueSync();
       return;
     }
 
@@ -1716,6 +1727,8 @@ export class CollabProvider {
       .toString(36)
       .slice(2, 7)}`;
     this.seenUpdateDocIds.add(chunkId);
+    this.inFlightBatch = [merged];
+    this.saveOfflineQueueSync();
 
     try {
       const now = new Date().toISOString();
@@ -1727,6 +1740,7 @@ export class CollabProvider {
         seq: nextSeq,
       });
 
+      this.inFlightBatch = [];
       this.recordWrite('chunk', 1, updateBase64.length);
       this.updateCursorTracking(chunkId, now);
       this.retryAttempt = 0;
@@ -1760,6 +1774,7 @@ export class CollabProvider {
         this.scheduleIdleCompaction();
       }
     } catch (error: any) {
+      this.inFlightBatch = [];
       this.seenUpdateDocIds.delete(chunkId);
       this.pendingUpdates.unshift(merged);
       this.metrics.pendingLocalUpdates = this.pendingUpdates.length;
@@ -1913,29 +1928,32 @@ export class CollabProvider {
     }
 
     // Gửi nốt các thay đổi chưa kịp đẩy trước khi hủy tài liệu Y.Doc
-    if (this.pendingUpdates.length > 0 && this.canEdit && db) {
+    if ((this.pendingUpdates.length > 0 || this.inFlightBatch.length > 0) && this.canEdit && db) {
       this.saveOfflineQueueSync();
       try {
         if (this.isFlushing) {
-          const remaining = this.pendingUpdates.splice(0, this.pendingUpdates.length);
-          const merged = remaining.length === 1 ? remaining[0] : Y.mergeUpdates(remaining);
-          const updateBase64 = uint8ToBase64(merged);
-          if (updateBase64.length <= MAX_CHUNK_BASE64_LENGTH) {
-            const nextSeq = ++this.seq;
-            const chunkId = `u_${Date.now().toString(36)}_${nextSeq}_${Math.random()
-              .toString(36)
-              .slice(2, 7)}`;
-            await setDoc(doc(db, 'collabProjects', this.projectId, 'updates', chunkId), {
-              updateBase64,
-              authorId: this.userId,
-              createdAt: new Date().toISOString(),
-              clientId: this.localClientId,
-              seq: nextSeq,
-            });
-            this.knownServerUpdateIds.add(chunkId);
-            this.saveOfflineQueueSync();
+          const remaining = [...this.inFlightBatch, ...this.pendingUpdates.splice(0, this.pendingUpdates.length)];
+          if (remaining.length > 0) {
+            const merged = remaining.length === 1 ? remaining[0] : Y.mergeUpdates(remaining);
+            const updateBase64 = uint8ToBase64(merged);
+            if (updateBase64.length <= MAX_CHUNK_BASE64_LENGTH) {
+              const nextSeq = ++this.seq;
+              const chunkId = `u_${Date.now().toString(36)}_${nextSeq}_${Math.random()
+                .toString(36)
+                .slice(2, 7)}`;
+              await setDoc(doc(db, 'collabProjects', this.projectId, 'updates', chunkId), {
+                updateBase64,
+                authorId: this.userId,
+                createdAt: new Date().toISOString(),
+                clientId: this.localClientId,
+                seq: nextSeq,
+              });
+              this.inFlightBatch = [];
+              this.knownServerUpdateIds.add(chunkId);
+              this.saveOfflineQueueSync();
+            }
           }
-        } else {
+        } else if (this.pendingUpdates.length > 0) {
           await this.flushPendingUpdates();
         }
       } catch {

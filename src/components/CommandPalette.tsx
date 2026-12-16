@@ -26,6 +26,7 @@ import {
   FolderTree,
   FolderArchive,
   RotateCcw,
+  History,
 } from 'lucide-react';
 import { Kbd } from './ui/Kbd';
 import { Project, WorkspacePreset } from '../types';
@@ -63,6 +64,7 @@ export interface CommandPaletteProps {
   onOpenJoinByCode?: () => void;
   onOpenTemplates: () => void;
   onOpenLearn: (lessonSlug?: string) => void;
+  onOpenReplay?: () => void;
   projects?: Project[];
   onSelectProject?: (project: Project) => void;
   isCodeEmpty?: boolean;
@@ -111,6 +113,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenJoinByCode,
   onOpenTemplates,
   onOpenLearn,
+  onOpenReplay,
   projects = [],
   onSelectProject,
   isCodeEmpty = false,
@@ -368,6 +371,17 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
+    if (onOpenReplay) {
+      list.push({
+        id: 'cmd-replay',
+        title: 'Xem lại quá trình gõ code (Time-lapse)',
+        category: 'actions',
+        icon: <History className="w-4 h-4 text-accent" strokeWidth={1.5} />,
+        action: onOpenReplay,
+        keywords: ['xem lai', 'qua trinh', 'replay', 'timelapse', 'lich su', 'history'],
+      });
+    }
+
     // Add Projects
     if (projects.length > 0 && onSelectProject) {
       projects.forEach((p) => {
@@ -434,6 +448,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenProjects,
     onOpenJoinByCode,
     onOpenLearn,
+    onOpenReplay,
     projects,
     onSelectProject,
     isCodeEmpty,

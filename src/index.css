@@ -491,6 +491,10 @@
     animation: none;
     background-color: var(--collab-flash-bg, rgba(99, 102, 241, 0.16));
   }
+  .cm-jump-flash-line {
+    animation: none;
+    background-color: var(--color-success-soft);
+  }
 }
 
 /* Line Comment Gutter & Clickable Line Numbers (Stage 4) */
@@ -805,4 +809,116 @@ html.is-touch .cm-collab-comment-badge::after {
     display: none;
   }
 }
+
+/* ============================================================================
+   TIME-LAPSE REPLAY VIRTUALIZED VIEWER (STAGE 2)
+   ============================================================================ */
+
+.cl-replay-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overflow-anchor: none;
+  background-color: var(--bg-editor-surface, var(--code-bg));
+  color: var(--text-primary);
+  user-select: text;
+  touch-action: none;
+}
+
+.cl-replay-viewport:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
+}
+
+.cl-replay-tab-crossfade {
+  transition: opacity 120ms ease-out;
+}
+
+.cl-replay-edit-line {
+  background-color: var(--code-line-highlight);
+}
+
+.cl-replay-edit-mark {
+  background-color: var(--accent-soft);
+  border-bottom: 1.5px solid var(--accent-base);
+  border-radius: 2px;
+}
+
+.cl-replay-bulk-line {
+  background-color: var(--color-warning-soft);
+}
+
+.cl-replay-bulk-mark {
+  background-color: var(--color-warning-soft);
+  border-bottom: 2px dashed var(--color-warning);
+  border-radius: 2px;
+}
+
+.cl-replay-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  font-family: var(--font-sans);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
+  border: 1px solid var(--color-warning);
+}
+
+.cl-replay-kind-tool {
+  background-color: var(--accent-soft);
+  color: var(--accent-base);
+  border-color: var(--accent-base);
+}
+
+@keyframes clReplayCaretBlink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.cl-replay-caret {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 2px;
+  background-color: var(--accent);
+  pointer-events: none;
+  will-change: transform, opacity;
+  z-index: 15;
+}
+
+.cl-replay-caret-idle {
+  animation: clReplayCaretBlink 1.05s steps(1, end) infinite;
+}
+
+.cl-tok-keyword { color: var(--syn-keyword); font-weight: 600; }
+.cl-tok-tag { color: var(--syn-tag); font-weight: 600; }
+.cl-tok-attr { color: var(--syn-attr); }
+.cl-tok-string { color: var(--syn-string); }
+.cl-tok-number { color: var(--syn-number); }
+.cl-tok-function { color: var(--syn-function); }
+.cl-tok-comment { color: var(--syn-comment); font-style: italic; }
+.cl-tok-property { color: var(--syn-property); }
+.cl-tok-value { color: var(--syn-value); }
+.cl-tok-operator { color: var(--accent); }
+
+@media (prefers-reduced-motion: reduce) {
+  .cl-replay-tab-crossfade {
+    transition: none;
+  }
+  .cl-replay-caret-idle {
+    animation: none;
+  }
+}
+
 

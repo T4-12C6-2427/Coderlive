@@ -1,6 +1,14 @@
 import { VfsNode } from '../types';
 import { buildRuntimeCaptureScript, CompiledPreviewResult, PreviewSourceMap } from './codeCompiler';
 import {
+  annotateHtmlSource,
+  buildInspectablePreviewDocument,
+  escapeClosingScriptTag as escapeClosingScriptTagShared,
+  escapeClosingStyleTag,
+  getInspectorThemeColors,
+  InspectorThemeColors,
+} from './domInspectorRuntime';
+import {
   findNodeByPath,
   getFileLanguageFromName,
   getNodePath,
@@ -31,10 +39,6 @@ function countLines(text: string): number {
     if (text.charCodeAt(i) === 10) count++;
   }
   return count;
-}
-
-function escapeClosingScriptTag(js: string): string {
-  return js.replace(/<\/script/gi, '<\\/script');
 }
 
 function getLineNumberAtOffset(text: string, offset: number): number {
@@ -138,7 +142,10 @@ export function compileVirtualProjectPreview(
   nodes: Record<string, VfsNode>,
   activePreviewHtmlId: string | null,
   channelToken: string,
-  options?: { fallbackInjectLegacyStyleAndScript?: boolean }
+  options?: {
+    fallbackInjectLegacyStyleAndScript?: boolean;
+    inspectorColors?: InspectorThemeColors;
+  }
 ): CompiledVfsPreviewResult {
   const emptySourceMap: PreviewSourceMap = {
     ranges: [],
@@ -198,49 +205,52 @@ export function compileVirtualProjectPreview(
     };
   }
 
+  const annotatedInputHtml = annotateHtmlSource(rawHtml);
+
   // Transform HTML while skipping HTML comments <!-- ... -->
   let outHtml = '';
   let i = 0;
-  const len = rawHtml.length;
+  const len = annotatedInputHtml.length;
   let hasInternalStylesheetLink = false;
   let hasInternalScriptSrc = false;
 
   while (i < len) {
-    const commentStart = rawHtml.indexOf('<!--', i);
-    const nextTagStart = rawHtml.indexOf('<', i);
+    const commentStart = annotatedInputHtml.indexOf('<!--', i);
+    const nextTagStart = annotatedInputHtml.indexOf('<', i);
 
     if (nextTagStart === -1) {
-      outHtml += rawHtml.slice(i);
+      outHtml += annotatedInputHtml.slice(i);
       break;
     }
 
     if (nextTagStart > i) {
-      outHtml += rawHtml.slice(i, nextTagStart);
+      outHtml += annotatedInputHtml.slice(i, nextTagStart);
       i = nextTagStart;
     }
 
     if (commentStart === i) {
-      const commentEnd = rawHtml.indexOf('-->', i + 4);
+      const commentEnd = annotatedInputHtml.indexOf('-->', i + 4);
       if (commentEnd === -1) {
-        outHtml += rawHtml.slice(i);
+        outHtml += annotatedInputHtml.slice(i);
         break;
       }
-      outHtml += rawHtml.slice(i, commentEnd + 3);
+      outHtml += annotatedInputHtml.slice(i, commentEnd + 3);
       i = commentEnd + 3;
       continue;
     }
 
     // Match <link ...>
-    if (/^<link\b/i.test(rawHtml.slice(i))) {
-      const gtIdx = rawHtml.indexOf('>', i);
+    if (/^<link\b/i.test(annotatedInputHtml.slice(i))) {
+      const gtIdx = annotatedInputHtml.indexOf('>', i);
       if (gtIdx === -1) {
-        outHtml += rawHtml.slice(i);
+        outHtml += annotatedInputHtml.slice(i);
         break;
       }
-      const fullTag = rawHtml.slice(i, gtIdx + 1);
+      const fullTag = annotatedInputHtml.slice(i, gtIdx + 1);
       const attrsText = fullTag.slice(5, fullTag.endsWith('/>') ? -2 : -1);
       const rel = (getAttrValue(attrsText, 'rel') || '').toLowerCase();
       const href = getAttrValue(attrsText, 'href');
+      const clSrcAttr = getAttrValue(attrsText, 'data-cl-src');
 
       if (href && !isExternalOrSpecialUrl(href)) {
         const targetPath = resolveRelativeVfsPath(htmlPath, href);
@@ -250,14 +260,17 @@ export function compileVirtualProjectPreview(
           hasInternalStylesheetLink = true;
           if (targetNode) {
             const resolvedCssPath = getNodePath(nodes, targetNode.id);
-            const resolvedCss = resolveCssFileContent(
-              nodes,
-              resolvedCssPath,
-              targetNode.content || '',
-              new Set<string>(),
-              missingReferences
+            const resolvedCss = escapeClosingStyleTag(
+              resolveCssFileContent(
+                nodes,
+                resolvedCssPath,
+                targetNode.content || '',
+                new Set<string>(),
+                missingReferences
+              )
             );
-            outHtml += `<style data-vfs-src="${resolvedCssPath.replace(/"/g, '&quot;')}">\n${resolvedCss}\n</style>`;
+            const srcAttrPart = clSrcAttr ? ` data-cl-src="${clSrcAttr}"` : '';
+            outHtml += `<style${srcAttrPart} data-vfs-src="${resolvedCssPath.replace(/"/g, '&quot;')}">\n${resolvedCss}\n</style>`;
             i = gtIdx + 1;
             continue;
           } else {
@@ -266,7 +279,7 @@ export function compileVirtualProjectPreview(
               rawRef: href,
               resolvedPath: targetPath,
               sourceFilePath: htmlPath,
-              line: getLineNumberAtOffset(rawHtml, i),
+              line: getLineNumberAtOffset(annotatedInputHtml, i),
             });
             outHtml += `<!-- Không tìm thấy CSS: ${href} -->`;
             i = gtIdx + 1;
@@ -290,19 +303,19 @@ export function compileVirtualProjectPreview(
     }
 
     // Match <script ... src="...">...</script>
-    if (/^<script\b/i.test(rawHtml.slice(i))) {
-      const gtIdx = rawHtml.indexOf('>', i);
+    if (/^<script\b/i.test(annotatedInputHtml.slice(i))) {
+      const gtIdx = annotatedInputHtml.indexOf('>', i);
       if (gtIdx === -1) {
-        outHtml += rawHtml.slice(i);
+        outHtml += annotatedInputHtml.slice(i);
         break;
       }
-      const openTag = rawHtml.slice(i, gtIdx + 1);
+      const openTag = annotatedInputHtml.slice(i, gtIdx + 1);
       const attrsText = openTag.slice(7, openTag.endsWith('/>') ? -2 : -1);
       const src = getAttrValue(attrsText, 'src');
 
       if (src && !isExternalOrSpecialUrl(src)) {
         hasInternalScriptSrc = true;
-        const closeMatch = rawHtml.slice(gtIdx + 1).match(/<\/script\s*>/i);
+        const closeMatch = annotatedInputHtml.slice(gtIdx + 1).match(/<\/script\s*>/i);
         const closeEnd =
           closeMatch && closeMatch.index !== undefined
             ? gtIdx + 1 + closeMatch.index + closeMatch[0].length
@@ -314,7 +327,7 @@ export function compileVirtualProjectPreview(
         if (targetNode) {
           const resolvedJsPath = getNodePath(nodes, targetNode.id);
           const remainingAttrs = removeAttr(attrsText, 'src');
-          const jsBody = escapeClosingScriptTag(targetNode.content || '');
+          const jsBody = escapeClosingScriptTagShared(targetNode.content || '');
           outHtml += `<script${remainingAttrs} data-vfs-src="${resolvedJsPath.replace(/"/g, '&quot;')}">\n${jsBody}\n//# sourceURL=vfs:${resolvedJsPath}\n</script>`;
         } else {
           missingReferences.push({
@@ -322,7 +335,7 @@ export function compileVirtualProjectPreview(
             rawRef: src,
             resolvedPath: targetPath,
             sourceFilePath: htmlPath,
-            line: getLineNumberAtOffset(rawHtml, i),
+            line: getLineNumberAtOffset(annotatedInputHtml, i),
           });
           outHtml += `<!-- Không tìm thấy JS: ${src} -->`;
         }
@@ -336,13 +349,13 @@ export function compileVirtualProjectPreview(
     }
 
     // Match <img ... src="..."> or <source ... src="..."> for internal SVG assets
-    if (/^<(?:img|source)\b/i.test(rawHtml.slice(i))) {
-      const gtIdx = rawHtml.indexOf('>', i);
+    if (/^<(?:img|source)\b/i.test(annotatedInputHtml.slice(i))) {
+      const gtIdx = annotatedInputHtml.indexOf('>', i);
       if (gtIdx === -1) {
-        outHtml += rawHtml.slice(i);
+        outHtml += annotatedInputHtml.slice(i);
         break;
       }
-      const fullTag = rawHtml.slice(i, gtIdx + 1);
+      const fullTag = annotatedInputHtml.slice(i, gtIdx + 1);
       const tagName = /^<img\b/i.test(fullTag) ? 'img' : 'source';
       const attrsText = fullTag.slice(tagName.length + 1, fullTag.endsWith('/>') ? -2 : -1);
       const src = getAttrValue(attrsText, 'src');
@@ -364,28 +377,30 @@ export function compileVirtualProjectPreview(
       continue;
     }
 
-    outHtml += rawHtml[i];
+    outHtml += annotatedInputHtml[i];
     i++;
   }
 
   let legacyCssTag = '';
   if (hasLegacyCssFallback && !hasInternalStylesheetLink && legacyStyleNode) {
     const resolvedCssPath = getNodePath(nodes, legacyStyleNode.id);
-    const resolvedCss = resolveCssFileContent(
-      nodes,
-      resolvedCssPath,
-      legacyStyleNode.content || '',
-      new Set<string>(),
-      missingReferences
+    const resolvedCss = escapeClosingStyleTag(
+      resolveCssFileContent(
+        nodes,
+        resolvedCssPath,
+        legacyStyleNode.content || '',
+        new Set<string>(),
+        missingReferences
+      )
     );
-    legacyCssTag = `<style data-vfs-src="${resolvedCssPath.replace(/"/g, '&quot;')}">\n${resolvedCss}\n</style>`;
+    legacyCssTag = `<style data-cl-skip="1" data-vfs-src="${resolvedCssPath.replace(/"/g, '&quot;')}">\n${resolvedCss}\n</style>`;
   }
 
   let legacyJsTag = '';
   if (hasLegacyJsFallback && !hasInternalScriptSrc && legacyScriptNode) {
     const resolvedJsPath = getNodePath(nodes, legacyScriptNode.id);
-    const jsBody = escapeClosingScriptTag(legacyScriptNode.content || '');
-    legacyJsTag = `<script data-vfs-src="${resolvedJsPath.replace(/"/g, '&quot;')}">\n${jsBody}\n//# sourceURL=vfs:${resolvedJsPath}\n</script>`;
+    const jsBody = escapeClosingScriptTagShared(legacyScriptNode.content || '');
+    legacyJsTag = `<script data-cl-skip="1" data-vfs-src="${resolvedJsPath.replace(/"/g, '&quot;')}">\n${jsBody}\n//# sourceURL=vfs:${resolvedJsPath}\n</script>`;
   }
 
   const runtimeScript = buildRuntimeCaptureScript(channelToken, {
@@ -393,61 +408,34 @@ export function compileVirtualProjectPreview(
     enableNavigation: true,
   });
 
-  const isFullHtml = /<html[\s>]|<!doctype/i.test(outHtml);
-  let finalDoc = '';
-
-  if (!isFullHtml) {
-    finalDoc = `<!DOCTYPE html>\n<html lang="vi">\n<head>\n  <meta charset="UTF-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n  <title>${htmlNode.name}</title>\n${runtimeScript}${legacyCssTag ? `\n${legacyCssTag}` : ''}\n</head>\n<body>\n${outHtml}${legacyJsTag ? `\n${legacyJsTag}` : ''}\n</body>\n</html>`;
-  } else {
-    let workingDoc = outHtml;
-    const headOpenMatch = workingDoc.match(/<head\b[^>]*>/i);
-    const htmlOpenMatch = workingDoc.match(/<html\b[^>]*>/i);
-    const doctypeMatch = workingDoc.match(/<!doctype[^>]*>/i);
-
-    let insertPos = 0;
-    if (headOpenMatch && headOpenMatch.index !== undefined) {
-      insertPos = headOpenMatch.index + headOpenMatch[0].length;
-    } else if (htmlOpenMatch && htmlOpenMatch.index !== undefined) {
-      insertPos = htmlOpenMatch.index + htmlOpenMatch[0].length;
-    } else if (doctypeMatch && doctypeMatch.index !== undefined) {
-      insertPos = doctypeMatch.index + doctypeMatch[0].length;
-    }
-
-    workingDoc = `${workingDoc.slice(0, insertPos)}\n${runtimeScript}\n${workingDoc.slice(insertPos)}`;
-
-    if (legacyCssTag) {
-      if (/<\/head>/i.test(workingDoc)) {
-        workingDoc = workingDoc.replace(/<\/head>/i, `${legacyCssTag}\n</head>`);
-      } else {
-        workingDoc = `${legacyCssTag}\n${workingDoc}`;
-      }
-    }
-    if (legacyJsTag) {
-      if (/<\/body>/i.test(workingDoc)) {
-        workingDoc = workingDoc.replace(/<\/body>/i, `${legacyJsTag}\n</body>`);
-      } else {
-        workingDoc = `${workingDoc}\n${legacyJsTag}`;
-      }
-    }
-    finalDoc = workingDoc;
-  }
+  const colors = options?.inspectorColors || getInspectorThemeColors();
+  const built = buildInspectablePreviewDocument({
+    html: outHtml,
+    skipAnnotateHtml: true,
+    accent: colors.accent,
+    accentSoft: colors.accentSoft,
+    onAccent: colors.onAccent,
+    title: htmlNode.name,
+    headExtra: `${runtimeScript}${legacyCssTag ? `\n${legacyCssTag}` : ''}`,
+    bodyEndExtra: legacyJsTag || undefined,
+  });
 
   const htmlLines = countLines(rawHtml);
-  const totalLines = countLines(finalDoc);
 
   return {
-    srcDoc: finalDoc,
+    srcDoc: built.srcDoc,
+    domNonce: built.nonce,
     sourceMap: {
       ranges: [
         {
           kind: 'html',
           docStartLine: 1,
-          docEndLine: totalLines,
+          docEndLine: built.totalLines,
           origStartLine: 1,
           firstLineColOffset: 0,
         },
       ],
-      totalLines,
+      totalLines: built.totalLines,
       htmlLineCount: htmlLines,
       cssLineCount: 0,
       jsLineCount: 0,

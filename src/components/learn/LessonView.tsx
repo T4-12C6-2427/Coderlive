@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
 import { html } from '@codemirror/lang-html';
+import { EditorView } from '@codemirror/view';
 import { oneDark } from '@codemirror/theme-one-dark';
 import {
   BookOpen,
@@ -60,6 +61,7 @@ export const LessonView: React.FC<LessonViewProps> = ({
   const [previewCode, setPreviewCode] = useState(lesson.initialCode);
   const [previewKey, setPreviewKey] = useState<number>(0);
   const [copied, setCopied] = useState(false);
+  const lessonEditorViewRef = useRef<EditorView | null>(null);
 
   // Sync when lesson changes
   useEffect(() => {
@@ -91,6 +93,40 @@ export const LessonView: React.FC<LessonViewProps> = ({
       setTimeout(() => setCopied(false), 2000);
     } catch {}
   };
+
+  const handleJumpLessonSource = useCallback((loc: { line: number; col: number }) => {
+    const view = lessonEditorViewRef.current;
+    if (!view) return;
+    try {
+      const safeLine = Math.max(1, Math.min(loc.line, view.state.doc.lines));
+      const lineObj = view.state.doc.line(safeLine);
+      const pos = Math.min(lineObj.from + Math.max(0, loc.col - 1), lineObj.to);
+      let headPos = pos;
+      const docText = view.state.doc.toString();
+      if (docText.charCodeAt(pos) === 60) {
+        let quote = 0;
+        let p = pos + 1;
+        const limit = Math.min(docText.length, pos + 2048);
+        while (p < limit) {
+          const ch = docText.charCodeAt(p);
+          if (quote) {
+            if (ch === quote) quote = 0;
+          } else if (ch === 34 || ch === 39) {
+            quote = ch;
+          } else if (ch === 62) {
+            headPos = p + 1;
+            break;
+          }
+          p++;
+        }
+      }
+      view.dispatch({
+        selection: { anchor: pos, head: headPos },
+        effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+      });
+      view.focus();
+    } catch {}
+  }, []);
 
   const extensions = useMemo(() => [html({ autoCloseTags: true, matchClosingTags: true })], []);
 
@@ -326,6 +362,9 @@ export const LessonView: React.FC<LessonViewProps> = ({
                   height="100%"
                   theme={oneDark}
                   extensions={extensions}
+                  onCreateEditor={(view) => {
+                    lessonEditorViewRef.current = view;
+                  }}
                   onChange={setEditableCode}
                   basicSetup={{
                     lineNumbers: true,
@@ -344,6 +383,8 @@ export const LessonView: React.FC<LessonViewProps> = ({
               title="Kết quả hiển thị trực tiếp"
               height={isMobile ? '250px' : '320px'}
               previewKey={previewKey}
+              enableInspector={!isJsCourse}
+              onJumpToSource={handleJumpLessonSource}
             />
           </div>
         </div>

@@ -38,6 +38,7 @@ import {
 } from '../services/userService';
 import { SearchVisibility, UserPrivacySettings } from '../types';
 import { Switch } from './ui/Controls';
+import { ReplayHistorySettingsCard } from './ReplayHistorySettingsCard';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -963,6 +964,9 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
               </div>
             )}
           </div>
+
+          {/* Replay History Recording Settings */}
+          <ReplayHistorySettingsCard />
 
           {/* Creation Date */}
           <div>
