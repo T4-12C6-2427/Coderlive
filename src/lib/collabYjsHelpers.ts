@@ -1,6 +1,6 @@
 import * as Y from 'yjs';
 import { diffLines } from 'diff';
-import { VfsNode, VfsNodeType } from '../types';
+import { ProjectFileKind, VfsNode, VfsNodeType } from '../types';
 
 export const YJS_VFS_MAP_NAME = 'vfsNodes';
 export const YJS_VFS_INIT_KEY = '__vfs_initialized__';
@@ -15,6 +15,10 @@ export interface SerializedVfsNodeMeta {
   name: string;
   type: VfsNodeType;
   parentId: string | null;
+  kind?: ProjectFileKind;
+  mime?: string;
+  size?: number;
+  assetId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -36,19 +40,23 @@ export function getFileIdForYTextName(textName: string): string | null {
   return null;
 }
 
-export function serializeVfsNodeMeta(node: Omit<VfsNode, 'content'>): string {
+export function serializeVfsNodeMeta(node: Omit<VfsNode, 'content' | 'data'>): string {
   const payload: SerializedVfsNodeMeta = {
     id: node.id,
     name: node.name,
     type: node.type,
     parentId: node.parentId ?? null,
+    ...(node.kind ? { kind: node.kind } : {}),
+    ...(node.mime ? { mime: node.mime } : {}),
+    ...(typeof node.size === 'number' ? { size: node.size } : {}),
+    ...(node.assetId ? { assetId: node.assetId } : {}),
     createdAt: typeof node.createdAt === 'number' ? node.createdAt : Date.now(),
     updatedAt: typeof node.updatedAt === 'number' ? node.updatedAt : Date.now(),
   };
   return JSON.stringify(payload);
 }
 
-export function parseVfsNodeMeta(raw: unknown): Omit<VfsNode, 'content'> | null {
+export function parseVfsNodeMeta(raw: unknown): Omit<VfsNode, 'content' | 'data'> | null {
   if (typeof raw !== 'string' || !raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<SerializedVfsNodeMeta>;
@@ -59,6 +67,10 @@ export function parseVfsNodeMeta(raw: unknown): Omit<VfsNode, 'content'> | null 
       name: String(parsed.name),
       type: parsed.type,
       parentId: parsed.parentId ? String(parsed.parentId) : null,
+      ...(parsed.kind ? { kind: parsed.kind } : {}),
+      ...(parsed.mime ? { mime: String(parsed.mime) } : {}),
+      ...(typeof parsed.size === 'number' ? { size: parsed.size } : {}),
+      ...(parsed.assetId ? { assetId: String(parsed.assetId) } : {}),
       createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };

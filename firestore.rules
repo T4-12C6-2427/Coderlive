@@ -43,8 +43,17 @@ service cloud.firestore {
       allow read, write: if isOwner(userId);
     }
 
-    // Tất cả các bộ sưu tập con của người dùng (preferences, learning, themes, health, v.v.)
-    match /users/{userId}/{document=**} {
+    // Các bộ sưu tập con riêng tư của người dùng (tránh wildcard đè lên luật kiểm tra của projects/files, templatePrefs, userInvites)
+    match /users/{userId}/learning/{docId} {
+      allow read, write: if isOwner(userId);
+    }
+    match /users/{userId}/preferences/{docId} {
+      allow read, write: if isOwner(userId);
+    }
+    match /users/{userId}/themes/{docId} {
+      allow read, write: if isOwner(userId);
+    }
+    match /users/{userId}/health/{docId} {
       allow read, write: if isOwner(userId);
     }
 
@@ -123,6 +132,46 @@ service cloud.firestore {
     match /users/{userId}/projects/{projectId} {
       allow get: if isOwner(userId) || resource.data.isShared == true;
       allow list, create, update, delete: if isOwner(userId);
+
+      // Tệp con của dự án cá nhân nhiều tệp (tối ưu gói Spark, kiểm tra chặt kích thước và đường dẫn)
+      match /files/{fileId} {
+        function isValidProjectFile(data) {
+          return data.keys().hasAll(['id', 'path', 'kind', 'mime', 'size', 'updatedAt'])
+            && data.keys().hasOnly(['id', 'path', 'kind', 'mime', 'content', 'data', 'size', 'updatedAt', 'assetId'])
+            && data.id == fileId
+            && data.path is string
+            && data.path.size() >= 1
+            && data.path.size() <= 200
+            && !data.path.matches('^/.*')
+            && !data.path.matches('.*\\.\\..*')
+            && data.kind in ['text', 'image', 'font', 'other']
+            && data.mime is string
+            && data.mime.size() >= 1
+            && data.mime.size() <= 120
+            && data.size is number
+            && data.size >= 0
+            && data.size <= 716800
+            && data.updatedAt is number
+            && (
+              (data.kind == 'text' && (!('content' in data) || (data.content is string && data.content.size() <= 524288)))
+              || (data.kind != 'text' && (!('data' in data) || (data.data is string && data.data.size() <= 960000)))
+            )
+            && (!('assetId' in data) || data.assetId == null || isValidId(data.assetId));
+        }
+
+        allow read: if isOwner(userId)
+          || (
+            exists(/databases/$(database)/documents/users/$(userId)/projects/$(projectId))
+            && get(/databases/$(database)/documents/users/$(userId)/projects/$(projectId)).data.isShared == true
+          );
+        allow create, update: if isOwner(userId)
+          && isValidId(projectId)
+          && isValidId(fileId)
+          && isValidProjectFile(request.resource.data);
+        allow delete: if isOwner(userId)
+          && isValidId(projectId)
+          && isValidId(fileId);
+      }
     }
 
     // =========================================================
@@ -736,6 +785,49 @@ service cloud.firestore {
           && isValidId(projectId)
           && isValidId(targetUid)
           && isCollabProjectOwner(projectId);
+      }
+
+      // Tài nguyên nhị phân (hình ảnh, phông chữ) của dự án nhóm (giới hạn 300 KB/tệp, lưu ngoài Yjs)
+      match /assets/{assetId} {
+        function isValidCollabAsset(data) {
+          return data.keys().hasAll(['id', 'path', 'kind', 'mime', 'data', 'size', 'createdBy', 'createdAt'])
+            && data.keys().hasOnly(['id', 'path', 'kind', 'mime', 'data', 'size', 'createdBy', 'createdAt'])
+            && data.id == assetId
+            && data.path is string
+            && data.path.size() >= 1
+            && data.path.size() <= 200
+            && !data.path.matches('^/.*')
+            && !data.path.matches('.*\\.\\..*')
+            && data.kind in ['image', 'font', 'other']
+            && data.mime is string
+            && data.mime.size() >= 1
+            && data.mime.size() <= 120
+            && data.size is number
+            && data.size >= 0
+            && data.size <= 307200
+            && data.data is string
+            && data.data.size() <= 420000
+            && data.createdBy == request.auth.uid
+            && data.createdAt is number;
+        }
+
+        allow get, list: if isSignedIn()
+          && isValidId(projectId)
+          && isCollabProjectMember(projectId);
+
+        allow create: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(assetId)
+          && isCollabProjectEditorOrOwner(projectId)
+          && isValidCollabAsset(request.resource.data);
+
+        allow delete: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(assetId)
+          && (
+            isCollabProjectOwner(projectId)
+            || (isCollabProjectEditorOrOwner(projectId) && resource.data.createdBy == request.auth.uid)
+          );
       }
     }
 

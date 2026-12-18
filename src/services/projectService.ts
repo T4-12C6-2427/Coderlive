@@ -9,10 +9,16 @@ import {
   query,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { Project, VfsNode } from '../types';
+import { Project, ProjectFile, ProjectFileIndexItem, VfsNode } from '../types';
 import { migrateProjectCode } from '../lib/codeCompiler';
 import { formatPublicEmailOrUsername } from '../lib/usernameAuth';
 import { sanitizeVfsNodesMap } from '../lib/vfsUtils';
+import {
+  deleteAllGuestProjectFiles,
+  deleteGuestProjectFile,
+  loadGuestProjectFiles,
+  saveGuestProjectFile,
+} from '../lib/guestProjectFilesDb';
 
 const GUEST_PROJECTS_KEY = 'coderlive_guest_projects_v1';
 const MAX_PERSONAL_VFS_JSON_BYTES = 850_000;
@@ -88,6 +94,10 @@ export async function getUserProjects(userId: string): Promise<Project[]> {
         htmlCode: migrated.htmlCode,
         cssCode: migrated.cssCode,
         jsCode: migrated.jsCode,
+        ...(typeof data.entry === 'string' ? { entry: data.entry } : {}),
+        ...(typeof data.autoLink === 'boolean' ? { autoLink: data.autoLink } : {}),
+        ...(typeof data.filesInSubcollection === 'boolean' ? { filesInSubcollection: data.filesInSubcollection } : {}),
+        ...(Array.isArray(data.fileIndex) ? { fileIndex: data.fileIndex as ProjectFileIndexItem[] } : {}),
         ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
         isShared: !!data.isShared,
         sharedAt: data.sharedAt || undefined,
@@ -139,6 +149,10 @@ export async function getProject(userId: string, projectId: string): Promise<Pro
       htmlCode: migrated.htmlCode,
       cssCode: migrated.cssCode,
       jsCode: migrated.jsCode,
+      ...(typeof data.entry === 'string' ? { entry: data.entry } : {}),
+      ...(typeof data.autoLink === 'boolean' ? { autoLink: data.autoLink } : {}),
+      ...(typeof data.filesInSubcollection === 'boolean' ? { filesInSubcollection: data.filesInSubcollection } : {}),
+      ...(Array.isArray(data.fileIndex) ? { fileIndex: data.fileIndex as ProjectFileIndexItem[] } : {}),
       ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
       isShared: !!data.isShared,
       sharedAt: data.sharedAt || undefined,
@@ -184,6 +198,10 @@ export async function getSharedProject(userId: string, projectId: string): Promi
       htmlCode: migrated.htmlCode,
       cssCode: migrated.cssCode,
       jsCode: migrated.jsCode,
+      ...(typeof data.entry === 'string' ? { entry: data.entry } : {}),
+      ...(typeof data.autoLink === 'boolean' ? { autoLink: data.autoLink } : {}),
+      ...(typeof data.filesInSubcollection === 'boolean' ? { filesInSubcollection: data.filesInSubcollection } : {}),
+      ...(Array.isArray(data.fileIndex) ? { fileIndex: data.fileIndex as ProjectFileIndexItem[] } : {}),
       ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
       isShared: true,
       sharedAt: data.sharedAt || undefined,
@@ -210,6 +228,10 @@ export async function saveProject(
     htmlCode: string;
     cssCode?: string;
     jsCode?: string;
+    entry?: string;
+    autoLink?: boolean;
+    filesInSubcollection?: boolean;
+    fileIndex?: ProjectFileIndexItem[];
     vfsNodes?: Record<string, VfsNode>;
     isShared?: boolean;
     authorEmail?: string;
@@ -228,6 +250,10 @@ export async function saveProject(
     htmlCode: projectData.htmlCode || '',
     cssCode: projectData.cssCode || '',
     jsCode: projectData.jsCode || '',
+    ...(typeof projectData.entry === 'string' ? { entry: projectData.entry } : {}),
+    ...(typeof projectData.autoLink === 'boolean' ? { autoLink: projectData.autoLink } : {}),
+    ...(typeof projectData.filesInSubcollection === 'boolean' ? { filesInSubcollection: projectData.filesInSubcollection } : {}),
+    ...(Array.isArray(projectData.fileIndex) ? { fileIndex: projectData.fileIndex } : {}),
     ...(sanitizedVfs ? { vfsNodes: sanitizedVfs } : {}),
     isShared: !!projectData.isShared,
     authorEmail: formatPublicEmailOrUsername(projectData.authorEmail) || undefined,
@@ -281,7 +307,25 @@ export async function saveProject(
 export async function updateProject(
   userId: string,
   projectId: string,
-  updates: Partial<Pick<Project, 'title' | 'description' | 'languages' | 'htmlCode' | 'cssCode' | 'jsCode' | 'vfsNodes' | 'isShared' | 'sharedAt' | 'authorEmail'>>
+  updates: Partial<
+    Pick<
+      Project,
+      | 'title'
+      | 'description'
+      | 'languages'
+      | 'htmlCode'
+      | 'cssCode'
+      | 'jsCode'
+      | 'entry'
+      | 'autoLink'
+      | 'filesInSubcollection'
+      | 'fileIndex'
+      | 'vfsNodes'
+      | 'isShared'
+      | 'sharedAt'
+      | 'authorEmail'
+    >
+  >
 ): Promise<void> {
   const now = new Date().toISOString();
   const sanitizedVfs =
@@ -386,6 +430,7 @@ export async function forkProject(
  * Xóa một dự án khỏi Firestore (hoặc localStorage cho khách)
  */
 export async function deleteProject(userId: string, projectId: string): Promise<void> {
+  await deleteAllGuestProjectFiles(projectId);
   if (!userId || userId === 'guest') {
     const list = getGuestProjects();
     const remaining = list.filter((p) => p.id !== projectId);
@@ -403,3 +448,89 @@ export async function deleteProject(userId: string, projectId: string): Promise<
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }
 }
+
+/**
+ * Lưu một tệp đơn lẻ vào subcollection users/{uid}/projects/{pid}/files/{fileId}
+ * (hoặc IndexedDB cho khách). Chỉ ghi đúng tệp thay đổi để tiết kiệm lượt ghi gói Spark.
+ */
+export async function saveProjectFile(
+  userId: string,
+  projectId: string,
+  file: ProjectFile
+): Promise<void> {
+  if (!userId || userId === 'guest') {
+    await saveGuestProjectFile(projectId, file);
+    return;
+  }
+  if (!db) throw new Error('Cơ sở dữ liệu Firestore chưa được kết nối');
+  const filePath = `users/${userId}/projects/${projectId}/files/${file.id}`;
+  try {
+    const ref = doc(db, 'users', userId, 'projects', projectId, 'files', file.id);
+    const payload: Record<string, any> = {
+      id: file.id,
+      path: file.path,
+      kind: file.kind,
+      mime: file.mime,
+      size: file.size,
+      updatedAt: file.updatedAt,
+      ...(file.kind === 'text' ? { content: file.content ?? '' } : { data: file.data ?? '' }),
+      ...(file.assetId ? { assetId: file.assetId } : {}),
+    };
+    await setDoc(ref, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, filePath);
+  }
+}
+
+export async function loadProjectFiles(
+  userId: string,
+  projectId: string
+): Promise<ProjectFile[]> {
+  if (!userId || userId === 'guest') {
+    return await loadGuestProjectFiles(projectId);
+  }
+  if (!db) return [];
+  const colPath = `users/${userId}/projects/${projectId}/files`;
+  try {
+    const colRef = collection(db, 'users', userId, 'projects', projectId, 'files');
+    const snap = await getDocs(colRef);
+    const files: ProjectFile[] = [];
+    snap.forEach((d) => {
+      const data = d.data();
+      if (!data?.path || !data?.kind) return;
+      files.push({
+        id: data.id || d.id,
+        path: String(data.path),
+        kind: data.kind,
+        mime: String(data.mime || 'text/plain'),
+        ...(data.kind === 'text' ? { content: String(data.content ?? '') } : { data: String(data.data ?? '') }),
+        size: Number(data.size) || 0,
+        updatedAt: Number(data.updatedAt) || Date.now(),
+        ...(data.assetId ? { assetId: String(data.assetId) } : {}),
+      });
+    });
+    return files;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, colPath);
+  }
+}
+
+export async function deleteProjectFile(
+  userId: string,
+  projectId: string,
+  fileId: string
+): Promise<void> {
+  if (!userId || userId === 'guest') {
+    await deleteGuestProjectFile(projectId, fileId);
+    return;
+  }
+  if (!db) return;
+  const filePath = `users/${userId}/projects/${projectId}/files/${fileId}`;
+  try {
+    const ref = doc(db, 'users', userId, 'projects', projectId, 'files', fileId);
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, filePath);
+  }
+}
+

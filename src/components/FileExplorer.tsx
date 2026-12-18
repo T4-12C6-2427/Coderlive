@@ -4,6 +4,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileCode2,
   FileJson,
   FilePlus,
@@ -17,12 +18,13 @@ import {
   PanelLeftClose,
   Pencil,
   RotateCcw,
+  Search,
   Square,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { EditorTab, VfsNode, VfsNodeType } from '../types';
+import { EditorTab, ProjectFileKind, VfsNode, VfsNodeType } from '../types';
 import {
   getChildren,
   getFileLanguageFromName,
@@ -35,6 +37,16 @@ import {
   validateNodeNameSegment,
   validateNodePathInput,
 } from '../lib/vfsUtils';
+import {
+  arrayBufferToBase64,
+  classifyFileByName,
+  formatBytesVi,
+  isExecutableFileName,
+  isLikelyBinaryBytes,
+  stripUtf8Bom,
+  validateAndCompressImageFile,
+} from '../lib/projectFileRules';
+import { stripVietnameseDiacritics } from '../lib/vfsDiagnostics';
 import { Modal } from './ui/Modal';
 import { ConfirmModal } from './ConfirmModal';
 
@@ -62,6 +74,10 @@ export interface ImportedVfsFileItem {
   name: string;
   content: string;
   relativePath?: string;
+  kind?: ProjectFileKind;
+  mime?: string;
+  data?: string;
+  size?: number;
 }
 
 interface FileExplorerProps {
@@ -83,6 +99,11 @@ interface FileExplorerProps {
   onMoveNode: (nodeId: string, targetParentId: string | null) => { ok: boolean; error?: string };
   onDeleteNode: (nodeId: string) => void;
   onDeleteNodes?: (nodeIds: string[]) => void;
+  onDuplicateNode?: (nodeId: string) => void;
+  onOpenZipImport?: () => void;
+  getReferenceCount?: (nodeId: string) => number;
+  issueCountsByFileId?: Record<string, number>;
+  onNoticeToast?: (message: string, variant?: 'info' | 'warning') => void;
   onImportFiles?: (
     files: ImportedVfsFileItem[],
     targetParentId: string | null
@@ -127,6 +148,11 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   onMoveNode,
   onDeleteNode,
   onDeleteNodes,
+  onDuplicateNode,
+  onOpenZipImport,
+  getReferenceCount,
+  issueCountsByFileId,
+  onNoticeToast,
   onImportFiles,
   onResetSample,
   onExportZip,
@@ -134,6 +160,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   isExportingZip = false,
   className = '',
 }) => {
+  const [searchQuery, setSearchQuery] = useState('');
   const [creatingState, setCreatingState] = useState<{
     parentId: string | null;
     type: VfsNodeType;
@@ -152,6 +179,11 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     id: string;
     name: string;
     itemCount: number;
+  } | null>(null);
+  const [pendingDeleteFileRef, setPendingDeleteFileRef] = useState<{
+    id: string;
+    name: string;
+    refCount: number;
   } | null>(null);
 
   const [isSelectMode, setIsSelectMode] = useState(false);
@@ -473,6 +505,12 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         });
         return;
       }
+    } else if (getReferenceCount) {
+      const refCount = getReferenceCount(node.id);
+      if (refCount > 0) {
+        setPendingDeleteFileRef({ id: node.id, name: node.name, refCount });
+        return;
+      }
     }
     performDeleteIds([node.id]);
   };
@@ -542,19 +580,81 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     if (filesArray.length === 0) return;
 
     const imported: ImportedVfsFileItem[] = [];
+    const warnings: string[] = [];
     for (const file of filesArray) {
-      // Skip oversized binary files (> 2MB) to keep localStorage & browser smooth
-      if (file.size > 2 * 1024 * 1024) continue;
-      try {
-        const content = await file.text();
+      if (file.name.toLowerCase().endsWith('.zip')) {
+        if (onOpenZipImport) {
+          onOpenZipImport();
+        } else {
+          warnings.push(`Dùng nút "Nhập ZIP" để mở ${file.name}.`);
+        }
+        continue;
+      }
+      if (isExecutableFileName(file.name)) {
+        warnings.push(`Đã chặn tệp thực thi không an toàn: ${file.name}`);
+        continue;
+      }
+      const cls = classifyFileByName(file.name);
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
+      if (cls.kind === 'image') {
+        const imgRes = await validateAndCompressImageFile(file);
+        if (!imgRes.ok) {
+          warnings.push(imgRes.error || `Không thể nén ảnh ${file.name}`);
+          continue;
+        }
+        if (!imgRes.data) {
+          warnings.push(`Không thể nén ảnh ${file.name}`);
+          continue;
+        }
         imported.push({
           name: file.name,
-          content,
-          relativePath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined,
+          content: '',
+          data: imgRes.data,
+          kind: 'image',
+          mime: imgRes.mime || cls.mime,
+          size: imgRes.size,
+          relativePath: rel,
         });
-      } catch {
-        // Ignore unreadable files
+        continue;
       }
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        if (cls.kind === 'font' || cls.kind === 'other' || isLikelyBinaryBytes(bytes)) {
+          if (bytes.byteLength > 700 * 1024) {
+            warnings.push(`Tệp nhị phân "${file.name}" vượt quá giới hạn 700 KB.`);
+            continue;
+          }
+          imported.push({
+            name: file.name,
+            content: '',
+            data: arrayBufferToBase64(buf),
+            kind: cls.kind === 'text' ? 'other' : cls.kind,
+            mime: cls.mime,
+            size: bytes.byteLength,
+            relativePath: rel,
+          });
+        } else {
+          if (bytes.byteLength > 500 * 1024) {
+            warnings.push(`Tệp văn bản "${file.name}" vượt quá giới hạn 500 KB.`);
+            continue;
+          }
+          const rawText = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+          imported.push({
+            name: file.name,
+            content: stripUtf8Bom(rawText),
+            kind: 'text',
+            mime: cls.mime,
+            size: bytes.byteLength,
+            relativePath: rel,
+          });
+        }
+      } catch {
+        warnings.push(`Không thể đọc tệp ${file.name}`);
+      }
+    }
+    if (warnings.length > 0 && onNoticeToast) {
+      onNoticeToast(warnings.join(' · '), 'warning');
     }
     if (imported.length > 0) {
       onImportFiles(imported, targetParentId);
@@ -684,8 +784,32 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     );
   };
 
+  const normalizedSearch = useMemo(
+    () => stripVietnameseDiacritics(searchQuery.trim().toLowerCase()),
+    [searchQuery]
+  );
+
+  const nodeMatchesSearch = useMemo(() => {
+    if (!normalizedSearch) return null;
+    const matchSet = new Set<string>();
+    for (const node of Object.values(nodes)) {
+      const fullPath = getNodePath(nodes, node.id).toLowerCase();
+      if (stripVietnameseDiacritics(fullPath).includes(normalizedSearch)) {
+        matchSet.add(node.id);
+        let pid = node.parentId;
+        while (pid && nodes[pid]) {
+          matchSet.add(pid);
+          pid = nodes[pid].parentId;
+        }
+      }
+    }
+    return matchSet;
+  }, [nodes, normalizedSearch]);
+
   const renderNodes = (parentId: string | null, depth: number): React.ReactNode => {
-    const children = getChildren(nodes, parentId);
+    const children = getChildren(nodes, parentId).filter(
+      (n) => !nodeMatchesSearch || nodeMatchesSearch.has(n.id)
+    );
     return (
       <>
         {creatingState && creatingState.parentId === parentId && renderCreateInput(depth)}
@@ -867,6 +991,19 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                     </>
                   )}
                   <span className="truncate">{node.name}</span>
+                  {!isFolder && node.kind && node.kind !== 'text' && typeof node.size === 'number' && node.size > 0 && (
+                    <span className="ml-auto pl-1 text-[9px] font-mono text-muted flex-shrink-0">
+                      {formatBytesVi(node.size)}
+                    </span>
+                  )}
+                  {!isFolder && issueCountsByFileId && (issueCountsByFileId[node.id] ?? 0) > 0 && (
+                    <span
+                      className="ml-1 px-1 py-0.2 rounded-full bg-warning-soft text-warning border border-warning/40 text-[9px] font-bold tabular-nums flex-shrink-0"
+                      title={`${issueCountsByFileId[node.id]} vấn đề`}
+                    >
+                      {issueCountsByFileId[node.id]}
+                    </span>
+                  )}
                 </button>
 
                 {canModifyTree && !isSelectMode && (
@@ -968,7 +1105,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           ref={fileUploadInputRef}
           type="file"
           multiple
-          accept=".html,.htm,.css,.js,.mjs,.cjs,.json,.svg,.md,.txt,.xml"
+          accept=".html,.htm,.css,.js,.mjs,.cjs,.json,.svg,.md,.txt,.xml,.png,.jpg,.jpeg,.webp,.gif,.ico,.woff,.woff2,.ttf,.otf,.mp3,.wav,.ogg,.mp4,.webm"
           className="hidden"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
@@ -1089,7 +1226,18 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                   <FolderArchive className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
                   <span className="truncate">Xuất ZIP</span>
                 </button>
-                {canModifyTree && (
+                {canModifyTree && onOpenZipImport && (
+                  <button
+                    type="button"
+                    onClick={onOpenZipImport}
+                    className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    title="Nhập tệp dự án từ kho lưu trữ .zip"
+                  >
+                    <Upload className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">Nhập ZIP</span>
+                  </button>
+                )}
+                {canModifyTree && !onOpenZipImport && (
                   <button
                     type="button"
                     onClick={onResetSample}
@@ -1101,6 +1249,30 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                   </button>
                 )}
               </div>
+
+              {totalItems > 0 && (
+                <div className="relative flex items-center">
+                  <Search className="w-3 h-3 text-muted absolute left-2 pointer-events-none" strokeWidth={1.75} />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Lọc tên tệp..."
+                    aria-label="Lọc tên tệp trong dự án"
+                    className="w-full pl-6 pr-6 py-1 rounded-[var(--radius-xs)] bg-input border border-subtle focus:border-[var(--accent-base)] text-[11px] text-primary placeholder-muted outline-none"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Xóa từ khóa lọc"
+                      className="absolute right-1.5 text-muted hover:text-primary cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -1272,6 +1444,19 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                 <Pencil className="w-3.5 h-3.5 text-secondary" />
                 <span>Đổi tên</span>
               </button>
+              {contextTargetNode.type === 'file' && onDuplicateNode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDuplicateNode(contextTargetNode.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-secondary" />
+                  <span>Nhân bản</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => openMoveModal(contextTargetNode)}
@@ -1371,6 +1556,23 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           setPendingDeleteFolder(null);
         }}
         onCancel={() => setPendingDeleteFolder(null)}
+      />
+
+      {/* Confirm deleting referenced file */}
+      <ConfirmModal
+        isOpen={Boolean(pendingDeleteFileRef)}
+        title={`Xóa tệp "${pendingDeleteFileRef?.name || ''}"?`}
+        message={`Tệp này đang được ${pendingDeleteFileRef?.refCount || 0} tệp khác tham chiếu. Xóa tệp có thể làm hỏng liên kết trong dự án.`}
+        confirmText="Vẫn xóa"
+        cancelText="Hủy bỏ"
+        isDangerous={true}
+        onConfirm={() => {
+          if (pendingDeleteFileRef) {
+            performDeleteIds([pendingDeleteFileRef.id]);
+          }
+          setPendingDeleteFileRef(null);
+        }}
+        onCancel={() => setPendingDeleteFileRef(null)}
       />
 
       {/* Confirm batch delete */}

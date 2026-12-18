@@ -20,21 +20,57 @@ export interface ConsoleMessage {
   col?: number | null;
   stack?: string | null;
   count?: number;
-  sourceType?: 'runtime' | 'promise' | 'console' | 'resource' | 'static';
+  sourceType?: 'runtime' | 'promise' | 'console' | 'resource' | 'static' | 'form' | 'notice';
   time: string;
+}
+
+export interface StaticIssueQuickFix {
+  label: string;
+  kind: 'replace-path' | 'create-file';
+  targetPath: string;
+  replacement?: string;
+  rawRef?: string;
 }
 
 export interface StaticIssue {
   id: string;
-  severity: 'error' | 'warn';
-  category: 'html' | 'css';
+  severity: 'error' | 'warn' | 'info';
+  category: 'html' | 'css' | 'js' | 'link' | 'project';
   tab: EditorTab;
+  fileId?: string | null;
   filePath?: string | null;
   line: number;
   col: number;
+  endCol?: number;
   message: string;
   codeSnippet?: string;
   ruleId: string;
+  suggestion?: string;
+  quickFix?: StaticIssueQuickFix;
+}
+
+export type ProjectFileKind = 'text' | 'image' | 'font' | 'other';
+
+export interface ProjectFile {
+  id: string;
+  path: string;
+  kind: ProjectFileKind;
+  mime: string;
+  content?: string;
+  data?: string;
+  size: number;
+  updatedAt: number;
+  assetId?: string;
+}
+
+export interface ProjectFileIndexItem {
+  id: string;
+  path: string;
+  kind: ProjectFileKind;
+  mime: string;
+  size: number;
+  updatedAt: number;
+  assetId?: string;
 }
 
 export type VfsNodeType = 'file' | 'folder';
@@ -46,7 +82,12 @@ export interface VfsNode {
   name: string;
   type: VfsNodeType;
   parentId: string | null;
+  kind?: ProjectFileKind;
+  mime?: string;
   content?: string;
+  data?: string;
+  size?: number;
+  assetId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -59,6 +100,8 @@ export interface VfsWorkspaceState {
   expandedFolderIds: Record<string, boolean>;
   activePreviewHtmlId: string | null;
   isExplorerOpen: boolean;
+  entry?: string;
+  autoLink?: boolean;
 }
 
 export type TemplateCategory =
@@ -77,6 +120,15 @@ export interface TemplateRelatedLesson {
   title: string;
 }
 
+export interface TemplateFileEntry {
+  path: string;
+  kind?: ProjectFileKind;
+  mime?: string;
+  content?: string;
+  data?: string;
+  size?: number;
+}
+
 export interface CodeTemplate {
   id: string;
   name: string;
@@ -92,6 +144,8 @@ export interface CodeTemplate {
   htmlCode: string;
   cssCode?: string;
   jsCode?: string;
+  files?: TemplateFileEntry[];
+  autoLink?: boolean;
   // Legacy support
   code?: string;
 }
@@ -111,6 +165,10 @@ export interface Project {
   htmlCode: string;
   cssCode?: string;
   jsCode?: string;
+  entry?: string;
+  autoLink?: boolean;
+  filesInSubcollection?: boolean;
+  fileIndex?: ProjectFileIndexItem[];
   vfsNodes?: Record<string, VfsNode>;
   isShared?: boolean;
   sharedAt?: string;
@@ -317,6 +375,8 @@ export interface PresenceSession {
   photoURL: string | null;
   color: string;
   tab: EditorTab;
+  activeFileId?: string | null;
+  activeFilePath?: string | null;
   cursor: PresenceCursor | null;
   selection: PresenceSelection | null;
   typingUntil: number;
@@ -333,6 +393,8 @@ export interface PresenceUser {
   color: string;
   role: CollabRole;
   tab: EditorTab;
+  activeFileId?: string | null;
+  activeFilePath?: string | null;
   isTyping: boolean;
   isIdle: boolean;
   idleMinutes: number;

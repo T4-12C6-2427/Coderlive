@@ -19,9 +19,11 @@ import {
   Maximize2,
   Minimize2,
   ArrowLeft,
+  ArrowRight,
   FileCode2,
   GitFork,
   X,
+  Wrench,
 } from 'lucide-react';
 import {
   DeviceMode,
@@ -68,12 +70,19 @@ interface PreviewPaneProps {
   onInspectorToast?: (message: string, variant?: 'info' | 'warning') => void;
   layoutMode?: LayoutMode;
   // Multi-file preview navigation
+  fileIndexMap?: Record<number, string>;
   htmlPages?: Array<{ id: string; path: string; name: string }>;
   activeHtmlPageId?: string | null;
   canNavigateBack?: boolean;
   onNavigateBack?: () => void;
+  canNavigateForward?: boolean;
+  onNavigateForward?: () => void;
+  previewFollowsActiveFile?: boolean;
+  onTogglePreviewFollowsActiveFile?: () => void;
   onSelectHtmlPage?: (fileId: string) => void;
   onNavigateRelativeLink?: (href: string, fromPath: string) => void;
+  onApplyIssueQuickFix?: (issue: StaticIssue) => void;
+  onNoticeToast?: (message: string, variant?: 'info' | 'warning') => void;
   // Stage 4: Đồng bộ chế độ xem trước (tắt mặc định)
   isCollabMode?: boolean;
   syncPreviewEnabled?: boolean;
@@ -121,12 +130,19 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   onJumpToLocation,
   onInspectorToast,
   layoutMode = 'horizontal',
+  fileIndexMap,
   htmlPages,
   activeHtmlPageId = null,
   canNavigateBack = false,
   onNavigateBack,
+  canNavigateForward = false,
+  onNavigateForward,
+  previewFollowsActiveFile = true,
+  onTogglePreviewFollowsActiveFile,
   onSelectHtmlPage,
   onNavigateRelativeLink,
+  onApplyIssueQuickFix,
+  onNoticeToast,
   isCollabMode = false,
   syncPreviewEnabled = false,
   onToggleSyncPreview,
@@ -148,7 +164,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   const [localInspectorNotice, setLocalInspectorNotice] = useState<string | null>(null);
   const [previewPaneHeight, setPreviewPaneHeight] = useState<number>(600);
   const [consoleFilter, setConsoleFilter] = useState<'all' | 'error' | 'warn' | 'log'>('all');
-  const [issuesFilter, setIssuesFilter] = useState<'all' | 'html' | 'css'>('all');
+  const [issuesFilter, setIssuesFilter] = useState<'all' | 'html' | 'css' | 'link'>('all');
   const [reloadKey, setReloadKey] = useState<number>(0);
   const [showReloadToast, setShowReloadToast] = useState<boolean>(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -195,6 +211,12 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   onJumpToLocationRef.current = onJumpToLocation;
   const onInspectorToastRef = useRef(onInspectorToast);
   onInspectorToastRef.current = onInspectorToast;
+  const onNoticeToastRef = useRef(onNoticeToast);
+  onNoticeToastRef.current = onNoticeToast;
+  const fileIndexMapRef = useRef(fileIndexMap);
+  fileIndexMapRef.current = fileIndexMap;
+  const slotDocsRef = useRef<[string, string]>(slotDocs);
+  slotDocsRef.current = slotDocs;
 
   // Double-buffering iframe: cập nhật nền ở iframe dự phòng rồi hoán đổi khi nạp xong để tránh nháy trắng
   useEffect(() => {
@@ -215,6 +237,10 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     }
 
     if (lastLoadedTokenRef.current === channelToken) {
+      return;
+    }
+    if (slotDocsRef.current[activeSlotRef.current] === compiledSrcDoc) {
+      lastLoadedTokenRef.current = channelToken;
       return;
     }
     lastLoadedTokenRef.current = channelToken;
@@ -276,13 +302,17 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
   }, [hideDomInVertical, drawerTab]);
 
   const handleInspectorJump = useCallback(
-    (loc: { line: number; col: number }) => {
+    (loc: { fileIndex?: number; line: number; col: number }) => {
       if (isMobile) {
         setIsMobileDomOpen(false);
       }
+      const mappedPath =
+        typeof loc.fileIndex === 'number' && fileIndexMapRef.current
+          ? fileIndexMapRef.current[loc.fileIndex] ?? activeHtmlPathRef.current ?? null
+          : activeHtmlPathRef.current ?? null;
       onJumpToLocationRef.current?.({
         tab: 'html',
-        filePath: activeHtmlPathRef.current ?? null,
+        filePath: mappedPath,
         line: loc.line,
         col: loc.col,
         selectOpeningTag: true,
@@ -358,6 +388,25 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         const fromPath = typeof data.url === 'string' ? data.url : '';
         if (href && onNavigateRelativeLinkRef.current) {
           onNavigateRelativeLinkRef.current(href, fromPath);
+        }
+        return;
+      }
+
+      if (data.sourceType === 'form' || data.sourceType === 'notice') {
+        const noticeText =
+          typeof data.message === 'string' && data.message.trim()
+            ? data.message
+            : 'Biểu mẫu chỉ chạy thử, không gửi đi đâu';
+        if (onNoticeToastRef.current) {
+          onNoticeToastRef.current(noticeText, 'info');
+        } else if (onInspectorToastRef.current) {
+          onInspectorToastRef.current(noticeText, 'info');
+        } else {
+          setLocalInspectorNotice(noticeText);
+          if (localNoticeTimerRef.current) clearTimeout(localNoticeTimerRef.current);
+          localNoticeTimerRef.current = setTimeout(() => {
+            setLocalInspectorNotice(null);
+          }, 2800);
         }
         return;
       }
@@ -490,6 +539,11 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     [staticIssues]
   );
 
+  const linkIssueCount = useMemo(
+    () => staticIssues.filter((i) => i.category === 'link' || i.category === 'project').length,
+    [staticIssues]
+  );
+
   // Most recent error message for banner
   const latestError = useMemo(() => {
     return [...consoleMessages].reverse().find((m) => m.type === 'error');
@@ -502,6 +556,9 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
 
   const filteredIssues = useMemo(() => {
     if (issuesFilter === 'all') return staticIssues;
+    if (issuesFilter === 'link') {
+      return staticIssues.filter((i) => i.category === 'link' || i.category === 'project');
+    }
     return staticIssues.filter((i) => i.category === issuesFilter);
   }, [staticIssues, issuesFilter]);
 
@@ -651,7 +708,22 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                   <ArrowLeft className="w-3 h-3" strokeWidth={1.75} />
                 </button>
               )}
-              <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel min-w-0 max-w-[180px]">
+              {onNavigateForward && (
+                <button
+                  type="button"
+                  disabled={!canNavigateForward}
+                  onClick={onNavigateForward}
+                  title="Đi tới trang HTML kế tiếp"
+                  aria-label="Đi tới trang sau"
+                  className="p-1 rounded-[var(--radius-xs)] border border-default bg-panel text-secondary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex-shrink-0"
+                >
+                  <ArrowRight className="w-3 h-3" strokeWidth={1.75} />
+                </button>
+              )}
+              <div
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel min-w-0 max-w-[190px]"
+                title={activeHtmlPath ? `/${activeHtmlPath}` : 'Chọn trang HTML'}
+              >
                 <FileCode2 className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
                 <select
                   value={activeHtmlPageId || ''}
@@ -666,6 +738,27 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                   ))}
                 </select>
               </div>
+              {onTogglePreviewFollowsActiveFile && (
+                <button
+                  type="button"
+                  onClick={onTogglePreviewFollowsActiveFile}
+                  aria-pressed={previewFollowsActiveFile}
+                  title={
+                    previewFollowsActiveFile
+                      ? 'Đang bật: xem trước tự chuyển khi bạn mở tệp HTML khác'
+                      : 'Đang tắt: giữ cố định trang xem trước hiện tại'
+                  }
+                  className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-medium whitespace-nowrap cursor-pointer flex-shrink-0 transition-colors ${
+                    previewFollowsActiveFile
+                      ? 'bg-accent-soft text-accent border-[var(--accent-base)]/40'
+                      : 'bg-panel text-muted border-default hover:text-primary'
+                  }`}
+                >
+                  <Link2 className="w-2.5 h-2.5 flex-shrink-0" />
+                  <span className="hidden lg:inline">Xem trước theo tệp đang mở</span>
+                  <span className="lg:hidden">Theo tệp</span>
+                </button>
+              )}
             </div>
           ) : (
             <span className="text-[11px] text-muted hidden xl:inline flex-shrink-0 truncate">
@@ -1236,10 +1329,21 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                     >
                       CSS ({cssIssueCount})
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setIssuesFilter('link')}
+                      className={`touch-target-h px-2 py-0.5 rounded-[var(--radius-xs)] text-[11px] transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
+                        issuesFilter === 'link'
+                          ? 'bg-accent-soft text-accent border border-[var(--accent-base)]/40 font-semibold shadow-xs'
+                          : 'text-secondary hover:text-primary'
+                      }`}
+                    >
+                      Liên kết ({linkIssueCount})
+                    </button>
                   </div>
 
                   <span className="hidden sm:inline text-[10px] text-muted whitespace-nowrap flex-shrink-0">
-                    Kiểm tra tĩnh tự động (DOMParser &amp; CSS)
+                    Kiểm tra tĩnh tự động (HTML, CSS &amp; liên kết tệp)
                   </span>
                 </div>
 
@@ -1248,11 +1352,30 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                   {filteredIssues.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-muted text-xs py-4 gap-2 text-center font-sans">
                       <CheckCircle2 className="w-6 h-6 text-success opacity-80" />
-                      <span>Không phát hiện gợi ý hoặc lỗi cú pháp HTML/CSS nào.</span>
+                      <span>Không phát hiện gợi ý, lỗi cú pháp hoặc liên kết hỏng nào.</span>
                     </div>
                   ) : (
                     filteredIssues.map((issue) => {
                       const locLabel = formatLocationLabel(issue.tab, issue.line, issue.col, issue.filePath);
+                      const isInfo = issue.severity === 'info';
+                      const isError = issue.severity === 'error';
+                      const cardTone = isError
+                        ? 'bg-danger-soft text-danger border-l-2 border-danger'
+                        : isInfo
+                        ? 'bg-accent-soft/40 text-info border-l-2 border-[var(--accent-base)]/60'
+                        : 'bg-warning-soft text-warning border-l-2 border-warning';
+                      const badgeTone = isError
+                        ? 'bg-elevated text-danger border border-danger/30'
+                        : isInfo
+                        ? 'bg-elevated text-info border border-[var(--accent-base)]/30'
+                        : 'bg-elevated text-warning border border-warning/30';
+                      const badgeLabel = isError
+                        ? 'Lỗi'
+                        : isInfo
+                        ? 'Lưu ý'
+                        : issue.category === 'link'
+                        ? 'Liên kết'
+                        : 'Gợi ý';
                       return (
                         <div
                           key={issue.id}
@@ -1270,18 +1393,24 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                               ? `Nhấp để nhảy tới ${locLabel || 'vị trí gợi ý'} trong trình soạn thảo`
                               : undefined
                           }
-                          className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-2 px-2.5 py-1.5 rounded-[var(--radius-xs)] bg-warning-soft text-warning border-l-2 border-warning cursor-pointer hover:brightness-105 transition-all"
+                          className={`flex flex-wrap sm:flex-nowrap items-start justify-between gap-2 px-2.5 py-1.5 rounded-[var(--radius-xs)] cursor-pointer hover:brightness-105 transition-all ${cardTone}`}
                         >
                           <div className="flex items-start gap-2 flex-1 min-w-0">
-                            <AlertTriangle className="w-3.5 h-3.5 text-warning flex-shrink-0 mt-0.5" />
-                            <span className="px-1.5 py-0.5 rounded bg-elevated text-warning border border-warning/30 text-[10px] font-bold uppercase font-sans flex-shrink-0">
-                              Gợi ý
+                            {isError ? (
+                              <AlertCircle className="w-3.5 h-3.5 text-danger flex-shrink-0 mt-0.5" />
+                            ) : isInfo ? (
+                              <Info className="w-3.5 h-3.5 text-info flex-shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle className="w-3.5 h-3.5 text-warning flex-shrink-0 mt-0.5" />
+                            )}
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase font-sans flex-shrink-0 ${badgeTone}`}>
+                              {badgeLabel}
                             </span>
                             <div className="flex-1 min-w-0 break-words">
                               <div className="font-sans text-xs text-primary">
                                 <span>{issue.message}</span>
                                 {locLabel && (
-                                  <span className="ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-elevated text-warning border border-warning/30 text-[10px] font-mono font-semibold underline decoration-dotted">
+                                  <span className={`ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold underline decoration-dotted ${badgeTone}`}>
                                     <LocateFixed className="w-2.5 h-2.5 flex-shrink-0" />
                                     <span>{locLabel}</span>
                                   </span>
@@ -1294,6 +1423,19 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                               )}
                             </div>
                           </div>
+                          {issue.quickFix && onApplyIssueQuickFix && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onApplyIssueQuickFix(issue);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--radius-xs)] bg-elevated border border-default text-primary hover:bg-accent-soft hover:text-accent hover:border-[var(--accent-base)]/40 text-[10px] font-sans font-semibold whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
+                            >
+                              <Wrench className="w-3 h-3 flex-shrink-0" />
+                              <span>{issue.quickFix.label}</span>
+                            </button>
+                          )}
                         </div>
                       );
                     })

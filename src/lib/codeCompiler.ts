@@ -267,14 +267,15 @@ export function buildRuntimeCaptureScript(
         if (/^(javascript:|mailto:|tel:|data:|blob:)/i.test(rawHref)) {
           if (/^javascript:/i.test(rawHref)) return;
           e.preventDefault();
-          emit({ sourceType: 'console', type: 'info', message: 'Liên kết (' + rawHref + ') bị chặn trong khung xem trước sandbox.' });
+          emit({ sourceType: 'notice', type: 'info', message: 'Liên kết (' + rawHref + ') bị chặn trong khung xem trước sandbox.' });
           return;
         }
         if (/^(https?:)?\/\//i.test(rawHref)) {
           e.preventDefault();
-          emit({ sourceType: 'console', type: 'info', message: 'Liên kết ngoài không thể mở trong khung xem trước sandbox: ' + rawHref });
+          emit({ sourceType: 'notice', type: 'info', message: 'Liên kết ngoài không thể mở trong khung xem trước sandbox: ' + rawHref });
           return;
         }
+        // Intercept both normal links and target="_blank" relative links inside preview
         e.preventDefault();
         emit({
           sourceType: 'navigate',
@@ -285,6 +286,41 @@ export function buildRuntimeCaptureScript(
         });
       } catch (navErr) {}
     }, true);
+
+    document.addEventListener('submit', function(e) {
+      try {
+        e.preventDefault();
+        emit({
+          sourceType: 'form',
+          type: 'info',
+          message: 'Biểu mẫu chỉ chạy thử, không gửi đi đâu'
+        });
+      } catch (formErr) {}
+    }, true);
+
+    try {
+      var origWinOpen = window.open;
+      window.open = function(url) {
+        var s = url ? String(url).trim() : '';
+        if (s && !/^(https?:)?\/\//i.test(s) && !/^(javascript:|mailto:|tel:|data:|blob:)/i.test(s)) {
+          emit({
+            sourceType: 'navigate',
+            type: 'info',
+            message: s,
+            url: CURRENT_HTML_PATH,
+            resourceUrl: s
+          });
+          return null;
+        }
+        emit({
+          sourceType: 'notice',
+          type: 'info',
+          message: 'Không thể mở cửa sổ mới trong khung xem trước sandbox' + (s ? ': ' + s : '.')
+        });
+        return null;
+      };
+      void origWinOpen;
+    } catch (openErr) {}
   }
 })();
 </script>`;
@@ -493,9 +529,9 @@ export function mapPreviewLocationToTab(
   const htmlMax = Math.max(1, countLines(htmlCode));
   const cssMax = Math.max(1, countLines(cssCode));
 
-  // 1. Nếu URL trực tiếp là sourceURL của JS tab hoặc tệp VFS
-  if (url && url.startsWith('vfs:') && line && line > 0) {
-    const vfsPath = url.slice(4);
+  // 1. Nếu URL trực tiếp là sourceURL của JS tab hoặc tệp VFS (coderlive:///path hoặc vfs:path)
+  if (url && (url.startsWith('coderlive:///') || url.startsWith('vfs:')) && line && line > 0) {
+    const vfsPath = url.startsWith('coderlive:///') ? url.slice('coderlive:///'.length) : url.slice(4);
     return {
       tab: 'js',
       filePath: vfsPath,
@@ -522,8 +558,10 @@ export function mapPreviewLocationToTab(
   for (const frame of frames) {
     if (isExtensionOrHostUrl(frame.source)) continue;
 
-    if (frame.source.startsWith('vfs:')) {
-      const vfsPath = frame.source.slice(4);
+    if (frame.source.startsWith('coderlive:///') || frame.source.startsWith('vfs:')) {
+      const vfsPath = frame.source.startsWith('coderlive:///')
+        ? frame.source.slice('coderlive:///'.length)
+        : frame.source.slice(4);
       return {
         tab: 'js',
         filePath: vfsPath,

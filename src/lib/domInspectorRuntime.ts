@@ -91,7 +91,8 @@ function isTagNameChar(code: number): boolean {
 export function annotateHtmlSource(
   rawHtml: string,
   initialLine = 1,
-  initialCol = 1
+  initialCol = 1,
+  fileIndex?: number
 ): string {
   if (!rawHtml) return '';
 
@@ -239,7 +240,10 @@ export function annotateHtmlSource(
 
     if (!shouldSkipAnnotation) {
       out += rawHtml.slice(lastEmit, nameEnd);
-      out += ` data-cl-src="${tagLine}:${tagCol}"`;
+      out +=
+        typeof fileIndex === 'number'
+          ? ` data-cl-src="${fileIndex}:${tagLine}:${tagCol}"`
+          : ` data-cl-src="${tagLine}:${tagCol}"`;
       lastEmit = nameEnd;
     }
 

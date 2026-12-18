@@ -30,6 +30,10 @@
         "cssCode": { "type": "string", "maxLength": 200000 },
         "jsCode": { "type": "string", "maxLength": 200000 },
         "vfsNodes": { "type": "object" },
+        "entry": { "type": "string", "maxLength": 200 },
+        "autoLink": { "type": "boolean" },
+        "filesInSubcollection": { "type": "boolean" },
+        "fileIndex": { "type": "array", "items": { "type": "object" } },
         "isShared": { "type": "boolean" },
         "sharedAt": { "type": "string" },
         "authorEmail": { "type": "string" },
@@ -37,6 +41,39 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["id", "userId", "title"]
+    },
+    "ProjectFile": {
+      "title": "ProjectFile",
+      "description": "Một tệp văn bản hoặc nhị phân thuộc dự án cá nhân nhiều tệp",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "path": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "kind": { "type": "string", "enum": ["text", "image", "font", "other"] },
+        "mime": { "type": "string", "maxLength": 120 },
+        "content": { "type": "string", "maxLength": 524288 },
+        "data": { "type": "string", "maxLength": 960000 },
+        "size": { "type": "integer" },
+        "updatedAt": { "type": "integer" },
+        "assetId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "path", "kind", "mime", "size", "updatedAt"]
+    },
+    "CollabAsset": {
+      "title": "CollabAsset",
+      "description": "Tài nguyên nhị phân (hình ảnh, phông chữ) của dự án nhóm, giới hạn 300 KB",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "path": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "kind": { "type": "string", "enum": ["image", "font", "other"] },
+        "mime": { "type": "string", "maxLength": 120 },
+        "data": { "type": "string", "maxLength": 420000 },
+        "size": { "type": "integer" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "integer" }
+      },
+      "required": ["id", "path", "kind", "mime", "data", "size", "createdBy", "createdAt"]
     },
     "LearningProgress": {
       "title": "LearningProgress",
@@ -334,6 +371,10 @@
       "schema": "Project",
       "description": "Danh sách các dự án mã nguồn của người dùng"
     },
+    "/users/{userId}/projects/{projectId}/files/{fileId}": {
+      "schema": "ProjectFile",
+      "description": "Các tệp con thuộc dự án cá nhân nhiều tệp"
+    },
     "/users/{userId}/learning/{docId}": {
       "schema": "LearningProgress",
       "description": "Tiến trình học tập theo từng khóa học"
@@ -397,6 +438,10 @@
     "/collabProjects/{projectId}/blockedUsers/{targetUid}": {
       "schema": "CollabBlockedUser",
       "description": "Danh sách người dùng đã bị chủ dự án chặn"
+    },
+    "/collabProjects/{projectId}/assets/{assetId}": {
+      "schema": "CollabAsset",
+      "description": "Tài nguyên nhị phân (hình ảnh, phông chữ) của dự án nhóm"
     }
   }
 }

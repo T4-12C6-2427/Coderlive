@@ -1132,7 +1132,23 @@ export function sanitizeVfsNodesMap(rawNodes: unknown): Record<string, VfsNode> 
       updatedAt: typeof node.updatedAt === 'number' ? node.updatedAt : Date.now(),
     };
     if (node.type === 'file') {
-      cleanNode.content = String(node.content ?? '');
+      if (node.kind && ['text', 'image', 'font', 'other'].includes(node.kind)) {
+        cleanNode.kind = node.kind;
+      }
+      if (typeof node.mime === 'string' && node.mime) {
+        cleanNode.mime = node.mime;
+      }
+      if (typeof node.size === 'number' && Number.isFinite(node.size) && node.size >= 0) {
+        cleanNode.size = node.size;
+      }
+      if (typeof node.assetId === 'string' && node.assetId) {
+        cleanNode.assetId = node.assetId;
+      }
+      if (cleanNode.kind && cleanNode.kind !== 'text') {
+        cleanNode.data = String(node.data ?? '');
+      } else {
+        cleanNode.content = String(node.content ?? '');
+      }
     }
     nodes[id] = cleanNode;
   }
@@ -1160,7 +1176,12 @@ export function getVfsNodesSignature(nodes: Record<string, VfsNode> | undefined 
         n.type,
         n.name,
         n.parentId ?? null,
-        n.type === 'file' ? String(n.content ?? '') : null,
+        n.kind ?? 'text',
+        n.type === 'file'
+          ? n.kind && n.kind !== 'text'
+            ? `bin:${n.size ?? 0}:${(n.data || '').slice(0, 64)}`
+            : String(n.content ?? '')
+          : null,
       ];
     })
   );

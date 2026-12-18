@@ -1,5 +1,7 @@
 import JSZip from 'jszip';
 import { VfsNode } from '../types';
+import { base64ToBytes, vfsNodesToProjectFiles } from './projectFileRules';
+import { resolveProject } from './resolveProject';
 import { getNodePath } from './vfsUtils';
 
 function slugifyZipName(title: string): string {
@@ -25,17 +27,31 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function buildReadmeContent(projectTitle: string, entryPath = 'index.html'): string {
+  return `Dự án: ${projectTitle || 'Coderlive Project'}
+=====================================
+
+Cách mở: mở ${entryPath} bằng trình duyệt web (Chrome, Firefox, Edge, Safari).
+
+Lưu ý:
+- Nếu dự án dùng ES Module (<script type="module">) hoặc fetch("data/..."), một số trình duyệt chặn đọc tệp cục bộ (file://). Bạn nên chạy qua Live Server cục bộ (ví dụ: npx serve .) hoặc đăng lên GitHub Pages / Netlify.
+- Đưa lên GitHub Pages: đẩy toàn bộ nội dung thư mục này lên repository GitHub, vào Settings -> Pages -> chọn nhánh main (thư mục root) để có đường dẫn web công khai miễn phí.
+`;
+}
+
 /**
- * Đóng gói toàn bộ cây thư mục & tệp trong Virtual File System thành tệp .zip
+ * Đóng gói toàn bộ cây thư mục & tệp (bao gồm hình ảnh/phông chữ nhị phân) thành tệp .zip
+ * kèm README.txt hướng dẫn mở và xuất bản lên GitHub Pages.
  */
 export async function exportVfsProjectToZip(
   nodes: Record<string, VfsNode>,
-  projectTitle: string
+  projectTitle: string,
+  options?: { entryPath?: string }
 ): Promise<number> {
   const zip = new JSZip();
   const entries = Object.values(nodes);
 
-  // Tạo thư mục trước để giữ nguyên cả thư mục rỗng
+  // Giữ nguyên cấu trúc thư mục rỗng
   for (const node of entries) {
     if (node.type === 'folder') {
       const folderPath = getNodePath(nodes, node.id);
@@ -46,20 +62,49 @@ export async function exportVfsProjectToZip(
   }
 
   let fileCount = 0;
+  let hasReadme = false;
   for (const node of entries) {
     if (node.type === 'file') {
       const filePath = getNodePath(nodes, node.id);
-      if (filePath) {
-        zip.file(filePath, node.content ?? '');
-        fileCount++;
+      if (!filePath) continue;
+      if (filePath.toLowerCase() === 'readme.txt') {
+        hasReadme = true;
       }
+      if (node.kind && node.kind !== 'text' && node.data) {
+        zip.file(filePath, base64ToBytes(node.data), { binary: true });
+      } else {
+        zip.file(filePath, node.content ?? '');
+      }
+      fileCount++;
     }
+  }
+
+  if (!hasReadme) {
+    zip.file('README.txt', buildReadmeContent(projectTitle, options?.entryPath || 'index.html'));
   }
 
   const blob = await zip.generateAsync({ type: 'blob' });
   const zipName = `${slugifyZipName(projectTitle)}.zip`;
   triggerBlobDownload(blob, zipName);
   return fileCount;
+}
+
+/**
+ * Xuất một tệp HTML duy nhất (nhúng toàn bộ CSS/JS/tài nguyên cục bộ bằng data URL)
+ */
+export function buildSingleFileHtmlExport(
+  nodes: Record<string, VfsNode>,
+  entryPath = 'index.html',
+  autoLink = true
+): string {
+  const files = vfsNodesToProjectFiles(nodes);
+  const resolved = resolveProject({
+    files,
+    entryPath,
+    autoLink,
+    standaloneSingleHtml: true,
+  });
+  return resolved.srcDoc;
 }
 
 /**
@@ -97,6 +142,7 @@ export async function exportTabProjectToZip(
     zip.file('js/main.js', jsCode);
     fileCount++;
   }
+  zip.file('README.txt', buildReadmeContent(projectTitle, 'index.html'));
 
   const blob = await zip.generateAsync({ type: 'blob' });
   const zipName = `${slugifyZipName(projectTitle)}.zip`;

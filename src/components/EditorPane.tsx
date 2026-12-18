@@ -7,7 +7,7 @@ import { Decoration, DecorationSet, EditorView, keymap } from '@codemirror/view'
 import { EditorState, Extension, Prec, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { yCollab, ySyncAnnotation, ySyncFacet, yUndoManagerKeymap } from 'y-codemirror.next';
 import * as Y from 'yjs';
-import { AlignLeft, Eye, FolderOpen, FolderTree, Loader2, Lock, Maximize2, MessageSquare, Minimize2, PanelLeftOpen, Plus, Redo2, Undo2, X } from 'lucide-react';
+import { AlignLeft, Eye, FolderOpen, FolderTree, Link2, Loader2, Lock, Maximize2, MessageSquare, Minimize2, PanelLeftOpen, Plus, Redo2, Undo2, X } from 'lucide-react';
 import {
   ThemeMode,
   EditorTab,
@@ -24,6 +24,9 @@ import { useIsMobile, useIsTouch } from '../hooks/useViewport';
 import { getHiddenLanguages } from '../lib/editorWorkspaceUtils';
 import { getFileLanguageFromName, getNodePath } from '../lib/vfsUtils';
 import { getYTextNameForVfsFile } from '../lib/collabYjsHelpers';
+import { getRelativePathCompletions } from '../lib/vfsDiagnostics';
+import { vfsNodesToProjectFiles } from '../lib/projectFileRules';
+import { FileBinaryViewer } from './FileBinaryViewer';
 import { FileExplorer, ImportedVfsFileItem } from './FileExplorer';
 import {
   addInsertFlashesEffect,
@@ -432,6 +435,13 @@ interface EditorPaneProps {
   ) => { ok: boolean; count: number; error?: string };
   onVfsResetSample?: () => void;
   onVfsExportZip?: () => void;
+  onVfsDuplicateNode?: (nodeId: string) => void;
+  onVfsOpenZipImport?: () => void;
+  getVfsReferenceCount?: (nodeId: string) => number;
+  issueCountsByFileId?: Record<string, number>;
+  autoLink?: boolean;
+  onToggleAutoLink?: () => void;
+  onNoticeToast?: (message: string, variant?: 'info' | 'warning') => void;
   isExportingZip?: boolean;
 }
 
@@ -501,6 +511,13 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
   onVfsImportFiles,
   onVfsResetSample,
   onVfsExportZip,
+  onVfsDuplicateNode,
+  onVfsOpenZipImport,
+  getVfsReferenceCount,
+  issueCountsByFileId,
+  autoLink = true,
+  onToggleAutoLink,
+  onNoticeToast,
   isExportingZip = false,
 }) => {
   const onInterceptUndoRef = useRef(onInterceptUndo);
@@ -732,6 +749,61 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     return getFileLanguageFromName(activeVfsNode.name);
   }, [activeVfsNode]);
 
+  const activeVfsFileForViewer = useMemo(() => {
+    if (!useVfsEditor || !activeVfsNode || !activeVfsPath) return null;
+    const kind = activeVfsNode.kind || 'text';
+    if (kind === 'text') return null;
+    return {
+      id: activeVfsNode.id,
+      path: activeVfsPath,
+      kind,
+      mime: activeVfsNode.mime || 'application/octet-stream',
+      data: activeVfsNode.data || '',
+      size: activeVfsNode.size || 0,
+      updatedAt: activeVfsNode.updatedAt || Date.now(),
+    };
+  }, [useVfsEditor, activeVfsNode, activeVfsPath]);
+
+  const allVfsFilesForCompletion = useMemo(() => {
+    if (!useVfsEditor || !vfsState) return [];
+    return vfsNodesToProjectFiles(vfsState.nodes);
+  }, [useVfsEditor, vfsState]);
+
+  const allVfsFilesRef = useRef(allVfsFilesForCompletion);
+  allVfsFilesRef.current = allVfsFilesForCompletion;
+  const activeVfsPathRef = useRef(activeVfsPath);
+  activeVfsPathRef.current = activeVfsPath;
+
+  const pathAutocompleteExt = useMemo(() => {
+    return EditorState.languageData.of(() => [
+      {
+        autocomplete: (context: any) => {
+          const currentPath = activeVfsPathRef.current;
+          const files = allVfsFilesRef.current;
+          if (!currentPath || files.length === 0) return null;
+          const line = context.state.doc.lineAt(context.pos);
+          const before = line.text.slice(0, context.pos - line.from);
+          const m = before.match(
+            /(?:href|src|poster)\s*=\s*["']([^"']*)$|url\(\s*["']?([^"')]*)$|@import\s+["']([^"']*)$|\b(?:import|export)\s+(?:[^'"]*from\s+)?["']([^"']*)$|\bfetch\(\s*["']([^"']*)$/i
+          );
+          if (!m) return null;
+          const prefix = m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '';
+          const from = context.pos - prefix.length;
+          const items = getRelativePathCompletions(files, currentPath, prefix);
+          if (items.length === 0) return null;
+          return {
+            from,
+            validFor: /^[^"'\s)]*$/,
+            options: items.map((rel) => ({
+              label: rel,
+              type: 'file',
+            })),
+          };
+        },
+      },
+    ]);
+  }, []);
+
   const syntaxLanguageMode: 'html' | 'css' | 'js' | 'plain' = useMemo(() => {
     if (useVfsEditor) {
       if (activeVfsLanguage === 'css') return 'css';
@@ -892,6 +964,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         },
       })
     );
+    list.push(pathAutocompleteExt);
     list.push(jumpHighlightExt.field);
     return list;
   }, [
@@ -903,6 +976,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     jsExtensions,
     collabExtension,
     presenceExtension,
+    pathAutocompleteExt,
     jumpHighlightExt,
   ]);
 
@@ -1843,7 +1917,29 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             </button>
           )}
 
-          {!isReadOnly && onFormatCode && (
+          {useVfsEditor && !isReadOnly && onToggleAutoLink && (
+            <button
+              type="button"
+              onClick={onToggleAutoLink}
+              aria-pressed={autoLink}
+              title={
+                autoLink
+                  ? 'Đang bật: tự nhúng style.css và script.js nếu HTML chưa có thẻ link/script'
+                  : 'Đang tắt: chỉ nạp các tệp được liên kết rõ ràng trong HTML'
+              }
+              className={`hidden md:flex touch-target-h items-center gap-1 px-2 py-1 rounded-[var(--radius-xs)] text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap border ${
+                autoLink
+                  ? 'bg-accent-soft text-accent border-[var(--accent-base)]/40'
+                  : 'bg-panel text-muted border-default hover:text-primary'
+              }`}
+            >
+              <Link2 className="w-3 h-3 flex-shrink-0" />
+              <span className="hidden xl:inline">Tự nhúng CSS/JS</span>
+              <span className="xl:hidden">Tự nhúng</span>
+            </button>
+          )}
+
+          {!isReadOnly && onFormatCode && !activeVfsFileForViewer && (
             <button
               type="button"
               onClick={onFormatCode}
@@ -1947,6 +2043,11 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                 onImportFiles={onVfsImportFiles}
                 onResetSample={() => onVfsResetSample?.()}
                 onExportZip={() => onVfsExportZip?.()}
+                onDuplicateNode={onVfsDuplicateNode}
+                onOpenZipImport={onVfsOpenZipImport}
+                getReferenceCount={getVfsReferenceCount}
+                issueCountsByFileId={issueCountsByFileId}
+                onNoticeToast={onNoticeToast}
                 onCollapse={onToggleExplorer}
                 isExportingZip={isExportingZip}
               />
@@ -2022,6 +2123,10 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                   </button>
                 )}
               </div>
+            </div>
+          ) : activeVfsFileForViewer && activeVfsNode ? (
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <FileBinaryViewer node={activeVfsNode} filePath={activeVfsPath || activeVfsNode.name} />
             </div>
           ) : (
             <div className="flex-1 min-h-0 overflow-hidden">

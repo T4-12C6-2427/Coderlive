@@ -11,7 +11,7 @@ export interface UsePreviewInspectorOptions {
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
   nonce: string | null | undefined;
   isEmpty?: boolean;
-  onJumpToSource?: (loc: { line: number; col: number }) => void;
+  onJumpToSource?: (loc: { line: number; col: number; fileIndex?: number }) => void;
   onJsElement?: (node: DomTreeNode) => void;
   turnOffInspectOnPick?: boolean;
 }
@@ -32,12 +32,25 @@ export interface UsePreviewInspectorResult {
   getNodeById: (id: string) => DomTreeNode | undefined;
 }
 
-function parseSourceLocation(src?: string | null): { line: number; col: number } | null {
+function parseSourceLocation(
+  src?: string | null
+): { line: number; col: number; fileIndex?: number } | null {
   if (!src || typeof src !== 'string') return null;
-  const colonIdx = src.indexOf(':');
-  if (colonIdx <= 0) return null;
-  const line = parseInt(src.slice(0, colonIdx), 10);
-  const col = parseInt(src.slice(colonIdx + 1), 10);
+  const parts = src.split(':');
+  if (parts.length === 3) {
+    const fileIndex = parseInt(parts[0], 10);
+    const line = parseInt(parts[1], 10);
+    const col = parseInt(parts[2], 10);
+    if (!Number.isFinite(line) || line < 1) return null;
+    return {
+      fileIndex: Number.isFinite(fileIndex) && fileIndex >= 0 ? fileIndex : undefined,
+      line,
+      col: Number.isFinite(col) && col >= 1 ? col : 1,
+    };
+  }
+  if (parts.length !== 2) return null;
+  const line = parseInt(parts[0], 10);
+  const col = parseInt(parts[1], 10);
   if (!Number.isFinite(line) || line < 1) return null;
   return {
     line,

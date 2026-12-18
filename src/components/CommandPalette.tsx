@@ -65,6 +65,8 @@ export interface CommandPaletteProps {
   onOpenTemplates: () => void;
   onOpenLearn: (lessonSlug?: string) => void;
   onOpenReplay?: () => void;
+  onOpenQuickOpen?: () => void;
+  onOpenGlobalSearch?: () => void;
   projects?: Project[];
   onSelectProject?: (project: Project) => void;
   isCodeEmpty?: boolean;
@@ -114,6 +116,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenTemplates,
   onOpenLearn,
   onOpenReplay,
+  onOpenQuickOpen,
+  onOpenGlobalSearch,
   projects = [],
   onSelectProject,
   isCodeEmpty = false,
@@ -382,6 +386,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
+    if (onOpenQuickOpen) {
+      list.push({
+        id: 'cmd-quick-open',
+        title: 'Mở nhanh tệp trong dự án',
+        category: 'actions',
+        icon: <FileCode2 className="w-4 h-4 text-accent" strokeWidth={1.5} />,
+        shortcut: 'Ctrl+P',
+        action: onOpenQuickOpen,
+        keywords: ['mo nhanh', 'quick open', 'tim tep', 'file', 'tep'],
+      });
+    }
+
+    if (onOpenGlobalSearch) {
+      list.push({
+        id: 'cmd-global-search',
+        title: 'Tìm và thay thế toàn dự án',
+        category: 'actions',
+        icon: <Search className="w-4 h-4 text-accent" strokeWidth={1.5} />,
+        shortcut: 'Ctrl+Shift+F',
+        action: onOpenGlobalSearch,
+        keywords: ['tim kiem', 'thay the', 'search', 'replace', 'toan du an'],
+      });
+    }
+
     // Add Projects
     if (projects.length > 0 && onSelectProject) {
       projects.forEach((p) => {
@@ -449,6 +477,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenJoinByCode,
     onOpenLearn,
     onOpenReplay,
+    onOpenQuickOpen,
+    onOpenGlobalSearch,
     projects,
     onSelectProject,
     isCodeEmpty,

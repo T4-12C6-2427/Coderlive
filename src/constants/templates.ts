@@ -599,8 +599,257 @@ animate();`,
   },
 ];
 
+const TINY_LOGO_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAGElEQVQoU2NkYGBg+M/AwMDAwEjEhgEAAE4CAQHxq5pEAAAAAElFTkSuQmCC';
+
+const MULTIPAGE_INDEX_HTML = `<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>Trang chủ — Website nhiều trang</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="index.html">
+      <img src="images/logo.png" alt="Logo" width="28" height="28">
+      <span>WebStudio</span>
+    </a>
+    <nav class="site-nav" aria-label="Điều hướng">
+      <a href="index.html" class="active">Trang chủ</a>
+      <a href="about.html">Giới thiệu</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Website nhiều trang liên kết thật</h1>
+      <p>Mẫu này minh họa cấu trúc thư mục thực tế: <code>css/</code>, <code>js/</code>, <code>images/</code> và <code>data/</code>.</p>
+      <a class="btn" href="about.html">Xem trang Giới thiệu</a>
+    </section>
+
+    <section class="cards">
+      <h2>Danh sách mục tải từ data/items.json</h2>
+      <div id="items-list" class="grid"></div>
+    </section>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>`;
+
+const MULTIPAGE_ABOUT_HTML = `<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>Giới thiệu — Website nhiều trang</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="index.html">
+      <img src="images/logo.png" alt="Logo" width="28" height="28">
+      <span>WebStudio</span>
+    </a>
+    <nav class="site-nav" aria-label="Điều hướng">
+      <a href="index.html">Trang chủ</a>
+      <a href="about.html" class="active">Giới thiệu</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Trang Giới thiệu</h1>
+      <p>Bạn đã điều hướng từ <code>index.html</code> sang <code>about.html</code> bằng đường dẫn tương đối.</p>
+      <a class="btn" href="index.html">Quay lại Trang chủ</a>
+    </section>
+  </main>
+</body>
+</html>`;
+
+const MULTIPAGE_THEME_CSS = `:root {
+  --bg: #f4f6fb;
+  --surface: #ffffff;
+  --ink: #172033;
+  --muted: #52607a;
+  --brand: #2563eb;
+  --border: #dce3f0;
+}`;
+
+const MULTIPAGE_STYLE_CSS = `@import "theme.css";
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  line-height: 1.5;
+}
+
+.site-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 700;
+}
+
+.site-nav {
+  display: flex;
+  gap: 12px;
+}
+
+.site-nav a {
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.site-nav a.active {
+  color: var(--brand);
+}
+
+.container {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 24px 16px;
+}
+
+.hero {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  margin-bottom: 20px;
+}
+
+.btn {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--brand);
+  color: #ffffff;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.item-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+}`;
+
+const MULTIPAGE_UTIL_JS = `export function formatBadge(label) {
+  return label.toUpperCase();
+}`;
+
+const MULTIPAGE_APP_JS = `import { formatBadge } from './util.js';
+
+async function loadItems() {
+  const host = document.getElementById('items-list');
+  if (!host) return;
+  try {
+    const res = await fetch('data/items.json');
+    const items = await res.json();
+    host.innerHTML = '';
+    for (const item of items) {
+      const card = document.createElement('article');
+      card.className = 'item-card';
+      const tag = document.createElement('strong');
+      tag.textContent = formatBadge(item.tag);
+      const title = document.createElement('h3');
+      title.textContent = item.title;
+      const desc = document.createElement('p');
+      desc.textContent = item.description;
+      card.append(tag, title, desc);
+      host.appendChild(card);
+    }
+  } catch (err) {
+    host.textContent = 'Không thể tải dữ liệu mẫu.';
+  }
+}
+
+loadItems();`;
+
+const MULTIPAGE_ITEMS_JSON = JSON.stringify(
+  [
+    { tag: 'html', title: 'Liên kết nhiều trang', description: 'Chuyển đổi giữa index.html và about.html bằng thẻ a.' },
+    { tag: 'css', title: 'Tách stylesheet', description: 'style.css dùng @import "theme.css" để tái sử dụng biến màu.' },
+    { tag: 'js', title: 'ES Module & JSON', description: 'app.js import hàm từ util.js và đọc data/items.json.' },
+  ],
+  null,
+  2
+);
+
+const MULTIPAGE_WEBSITE_TEMPLATE: CodeTemplate = {
+  id: 'multipage-website',
+  name: 'Website nhiều trang',
+  description: 'Dự án gồm nhiều tệp thật: index.html, about.html, CSS @import, ES module JS, ảnh PNG và dữ liệu JSON',
+  badge: 'Nhiều tệp',
+  category: 'Trang web',
+  difficulty: 'Trung bình',
+  tags: ['nhieu tep', 'multi-file', 'website', 'css import', 'es module', 'fetch json'],
+  learningPoints: [
+    'Liên kết nhiều trang HTML bằng đường dẫn tương đối như about.html',
+    'Tách CSS dùng chung với quy tắc @import "theme.css"',
+    'Dùng ES Module (import/export) và fetch("data/items.json") ngay trong khung xem trước',
+  ],
+  relatedLessons: [
+    { courseId: 'html', slug: 'the-ngu-nghia-semantic', title: 'Khối và thẻ ngữ nghĩa' },
+    { courseId: 'css', slug: 'flexbox-bo-cuc-linh-hoat', title: 'Flexbox: Bố cục linh hoạt' },
+    { courseId: 'js', slug: 'su-kien-event-listener', title: 'Sự kiện trong JavaScript' },
+  ],
+  createdOrder: 99,
+  iconKey: 'globe',
+  autoLink: false,
+  htmlCode: `<header class="site-header">
+  <h1>Website nhiều trang</h1>
+  <p>Hãy dùng nút "Dùng mẫu này" để mở đầy đủ thư mục css/, js/, images/ và data/.</p>
+</header>`,
+  cssCode: `.site-header {
+  padding: 20px;
+  background: #ffffff;
+  color: #172033;
+  font-family: system-ui, sans-serif;
+}`,
+  jsCode: `console.log('Mẫu website nhiều trang đã sẵn sàng');`,
+  files: [
+    { path: 'index.html', kind: 'text', mime: 'text/html', content: MULTIPAGE_INDEX_HTML },
+    { path: 'about.html', kind: 'text', mime: 'text/html', content: MULTIPAGE_ABOUT_HTML },
+    { path: 'css/theme.css', kind: 'text', mime: 'text/css', content: MULTIPAGE_THEME_CSS },
+    { path: 'css/style.css', kind: 'text', mime: 'text/css', content: MULTIPAGE_STYLE_CSS },
+    { path: 'js/util.js', kind: 'text', mime: 'text/javascript', content: MULTIPAGE_UTIL_JS },
+    { path: 'js/app.js', kind: 'text', mime: 'text/javascript', content: MULTIPAGE_APP_JS },
+    { path: 'images/logo.png', kind: 'image', mime: 'image/png', data: TINY_LOGO_PNG_BASE64, size: 80 },
+    { path: 'data/items.json', kind: 'text', mime: 'application/json', content: MULTIPAGE_ITEMS_JSON },
+  ],
+};
+
 export const CODE_TEMPLATES: CodeTemplate[] = [
   ...CORE_TEMPLATES,
+  MULTIPAGE_WEBSITE_TEMPLATE,
   ...BATCH_1_WEBSITE_TEMPLATES,
   ...BATCH_2_TEMPLATES,
   ...BATCH_3_TEMPLATES,

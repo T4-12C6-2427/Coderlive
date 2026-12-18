@@ -222,7 +222,19 @@ import {
   validateNodeName,
 } from './lib/vfsUtils';
 import { compileVirtualProjectPreview, VfsMissingReference } from './lib/vfsCompiler';
-import { exportTabProjectToZip, exportVfsProjectToZip } from './lib/vfsZipExport';
+import { buildSingleFileHtmlExport, exportTabProjectToZip, exportVfsProjectToZip } from './lib/vfsZipExport';
+import { parseAndValidateZipBuffer } from './lib/vfsZipImport';
+import {
+  isSimpleThreeTabFileList,
+  vfsNodesToProjectFiles,
+} from './lib/projectFileRules';
+import {
+  applyPathQuickFix,
+  findReferencesToPath,
+  runProjectLinkDiagnostics,
+} from './lib/vfsDiagnostics';
+import { QuickOpenModal } from './components/QuickOpenModal';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import {
   loadLocalTemplatePrefs,
   loadCloudTemplatePrefs,
@@ -413,6 +425,11 @@ export default function App() {
     activeHtmlId: initialScratchVfs.activePreviewHtmlId,
   }));
   const [previewNavHistory, setPreviewNavHistory] = useState<string[]>([]);
+  const [previewForwardHistory, setPreviewForwardHistory] = useState<string[]>([]);
+  const [previewFollowsActiveFile, setPreviewFollowsActiveFile] = useState<boolean>(true);
+  const [isQuickOpenOpen, setIsQuickOpenOpen] = useState<boolean>(false);
+  const [isGlobalSearchOpen, setIsGlobalSearchOpen] = useState<boolean>(false);
+  const zipImportInputRef = useRef<HTMLInputElement>(null);
   const [isResetSampleModalOpen, setIsResetSampleModalOpen] = useState<boolean>(false);
   const [isExportingZip, setIsExportingZip] = useState<boolean>(false);
 
@@ -634,6 +651,8 @@ export default function App() {
     [isSharedView, activeCollabProject?.id, activeProject?.id, currentUser?.uid]
   );
 
+  const currentAutoLink = activeVfsWorkspace.autoLink ?? true;
+
   const compiledPreview = useMemo(() => {
     const token = `ch_${refreshTrigger}_${Date.now().toString(36)}_${Math.random()
       .toString(36)
@@ -643,7 +662,7 @@ export default function App() {
         previewVfsSnapshot.nodes,
         previewVfsSnapshot.activeHtmlId,
         token,
-        { fallbackInjectLegacyStyleAndScript: isCollabMode }
+        { fallbackInjectLegacyStyleAndScript: isCollabMode ? true : currentAutoLink }
       );
       return {
         token,
@@ -663,9 +682,10 @@ export default function App() {
       activeHtmlId: null as string | null,
       activeHtmlPath: null as string | null,
       missingReferences: [] as VfsMissingReference[],
+      fileIndexMap: {} as Record<number, string>,
       isVfs: false as const,
     };
-  }, [isVfsMode, isCollabMode, previewVfsSnapshot, previewSnapshot, refreshTrigger]);
+  }, [isVfsMode, isCollabMode, currentAutoLink, previewVfsSnapshot, previewSnapshot, refreshTrigger]);
 
   const vfsHtmlPages = useMemo(() => {
     if (!isVfsMode) return undefined;
@@ -675,6 +695,16 @@ export default function App() {
       name: node.name,
     }));
   }, [isVfsMode, activeVfsWorkspace.nodes]);
+
+  const activeProjectFiles = useMemo(
+    () => (isVfsMode ? vfsNodesToProjectFiles(activeVfsWorkspace.nodes) : []),
+    [isVfsMode, activeVfsWorkspace.nodes]
+  );
+
+  const isMultiFileProject = useMemo(
+    () => isVfsMode && !isSimpleThreeTabFileList(activeProjectFiles.map((f) => f.path)),
+    [isVfsMode, activeProjectFiles]
+  );
 
   const activeVfsFileNode = useMemo(() => {
     if (!isVfsMode || !activeVfsWorkspace.activeFileId) return null;
@@ -947,6 +977,20 @@ export default function App() {
         e.preventDefault();
         setIsCommandPaletteOpen((prev) => !prev);
         return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p' && !isLearningOpen) {
+        if (isVfsMode) {
+          e.preventDefault();
+          setIsQuickOpenOpen((prev) => !prev);
+          return;
+        }
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'f' && !isLearningOpen) {
+        if (isVfsMode) {
+          e.preventDefault();
+          setIsGlobalSearchOpen((prev) => !prev);
+          return;
+        }
       }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b' && !isLearningOpen) {
         if (isVfsMode) {
@@ -2173,6 +2217,7 @@ export default function App() {
           const combined: StaticIssue[] = [];
           const seen = new Set<string>();
           for (const { node, path } of allFiles) {
+            if (node.kind && node.kind !== 'text') continue;
             const lang = getFileLanguageFromName(node.name);
             const rawIssues =
               lang === 'html'
@@ -2187,9 +2232,23 @@ export default function App() {
               combined.push({
                 ...issue,
                 id: `${path}:${issue.id}`,
+                fileId: node.id,
                 filePath: path,
               });
             }
+          }
+          // Chạy kiểm tra liên kết đa tệp (missing, case-mismatch, circular @import, unused, unreachable)
+          const projectFiles = vfsNodesToProjectFiles(vfs.nodes);
+          const linkIssues = runProjectLinkDiagnostics(
+            projectFiles,
+            vfs.entry || 'index.html',
+            vfs.autoLink !== false
+          );
+          for (const issue of linkIssues) {
+            const dedupKey = `${issue.filePath}:${issue.line}:${issue.col}:${issue.ruleId}:${issue.message}`;
+            if (seen.has(dedupKey)) continue;
+            seen.add(dedupKey);
+            combined.push(issue);
           }
           setStaticIssues(combined);
         };
@@ -3784,7 +3843,7 @@ export default function App() {
           ? prev.openFileIds
           : [...prev.openFileIds, fileId];
         const isHtml = isHtmlFileName(node.name);
-        const nextPreviewId = isHtml ? fileId : prev.activePreviewHtmlId;
+        const nextPreviewId = isHtml && previewFollowsActiveFile ? fileId : prev.activePreviewHtmlId;
         return {
           ...prev,
           activeFileId: fileId,
@@ -3801,8 +3860,9 @@ export default function App() {
         const node = nextState.nodes[fileId];
         if (node && node.type === 'file') {
           setActiveTab(getEditorTabForLanguage(getFileLanguageFromName(node.name)));
-          if (isHtmlFileName(node.name) && prev.activePreviewHtmlId !== fileId) {
+          if (previewFollowsActiveFile && isHtmlFileName(node.name) && prev.activePreviewHtmlId !== fileId) {
             setPreviewNavHistory([]);
+            setPreviewForwardHistory([]);
             scheduleVfsPreviewAndChecks(nextState, true);
           }
         }
@@ -3814,12 +3874,19 @@ export default function App() {
       if (nextState === prev) return;
       commitVfsWorkspace(nextState);
       const node = nextState.nodes[fileId];
-      if (node && node.type === 'file' && isHtmlFileName(node.name) && prev.activePreviewHtmlId !== fileId) {
+      if (
+        previewFollowsActiveFile &&
+        node &&
+        node.type === 'file' &&
+        isHtmlFileName(node.name) &&
+        prev.activePreviewHtmlId !== fileId
+      ) {
         setPreviewNavHistory([]);
+        setPreviewForwardHistory([]);
         scheduleVfsPreviewAndChecks(nextState, true);
       }
     },
-    [isCollabMode, commitCollabVfsWorkspace, commitVfsWorkspace, scheduleVfsPreviewAndChecks]
+    [isCollabMode, previewFollowsActiveFile, commitCollabVfsWorkspace, commitVfsWorkspace, scheduleVfsPreviewAndChecks]
   );
 
   const handleVfsCloseOpenFile = useCallback(
@@ -4107,11 +4174,24 @@ export default function App() {
 
       for (const item of files) {
         const pathInput = item.relativePath && item.relativePath.trim() ? item.relativePath : item.name;
+        const isBinary = Boolean(item.kind && item.kind !== 'text');
         const res = createNodesAtPath(nextNodes, targetParentId, 'file', pathInput, {
-          contentOverride: item.content,
+          contentOverride: isBinary ? '' : item.content,
           overwriteExistingFile: true,
         });
         if (!res.ok) continue;
+
+        if (isBinary && res.nodes[res.targetId]) {
+          res.nodes[res.targetId] = {
+            ...res.nodes[res.targetId],
+            content: '',
+            kind: item.kind,
+            mime: item.mime || 'application/octet-stream',
+            data: item.data || '',
+            size: item.size || 0,
+            updatedAt: Date.now(),
+          };
+        }
 
         nextNodes = res.nodes;
         nextExpanded = { ...nextExpanded, ...res.expandedFolderIds };
@@ -4531,6 +4611,245 @@ export default function App() {
     }
   }, [isExportingZip, isVfsMode, activeVfsWorkspaceRef, projectTitle, getLiveCodes, showToast]);
 
+  const handleToggleAutoLink = useCallback(() => {
+    if (!isVfsMode || isCollabMode || isEditorReadOnly) return;
+    const nextAuto = !(vfsWorkspaceRef.current.autoLink ?? true);
+    const nextState: VfsWorkspaceState = {
+      ...vfsWorkspaceRef.current,
+      autoLink: nextAuto,
+    };
+    commitVfsWorkspace(nextState);
+    applyVfsPreviewNow(nextState, true);
+    showToast(
+      nextAuto
+        ? 'Đã bật tự động nhúng style.css và script.js'
+        : 'Đã tắt tự động nhúng CSS/JS — chỉ nạp tệp có liên kết rõ ràng',
+      'info'
+    );
+  }, [isVfsMode, isCollabMode, isEditorReadOnly, commitVfsWorkspace, applyVfsPreviewNow, showToast]);
+
+  const handleVfsDuplicateNode = useCallback(
+    (nodeId: string) => {
+      if (!isVfsMode || isCollabMode || isEditorReadOnly) return;
+      const current = vfsWorkspaceRef.current;
+      const target = current.nodes[nodeId];
+      if (!target || target.type !== 'file') return;
+      const dotIdx = target.name.lastIndexOf('.');
+      const base = dotIdx > 0 ? target.name.slice(0, dotIdx) : target.name;
+      const ext = dotIdx > 0 ? target.name.slice(dotIdx) : '';
+      let copyIdx = 1;
+      let candidateName = `${base}-copy${ext}`;
+      while (!validateNodeName(current.nodes, candidateName, target.parentId).valid && copyIdx < 50) {
+        copyIdx += 1;
+        candidateName = `${base}-copy-${copyIdx}${ext}`;
+      }
+      const res = createNodesAtPath(current.nodes, target.parentId, 'file', candidateName, {
+        contentOverride: target.content || '',
+      });
+      if (!res.ok) {
+        showToast(res.error || 'Không thể nhân bản tệp.', 'warning');
+        return;
+      }
+      if (target.kind && target.kind !== 'text' && res.nodes[res.targetId]) {
+        res.nodes[res.targetId] = {
+          ...res.nodes[res.targetId],
+          kind: target.kind,
+          mime: target.mime,
+          data: target.data,
+          size: target.size,
+        };
+      }
+      const nextState: VfsWorkspaceState = {
+        ...current,
+        nodes: res.nodes,
+        openFileIds: current.openFileIds.includes(res.targetId)
+          ? current.openFileIds
+          : [...current.openFileIds, res.targetId],
+        activeFileId: res.targetId,
+      };
+      commitVfsWorkspace(nextState);
+      scheduleVfsPreviewAndChecks(nextState, true);
+      showToast(`Đã nhân bản thành "${candidateName}"`, 'success');
+    },
+    [isVfsMode, isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const getVfsReferenceCount = useCallback((nodeId: string): number => {
+    const current = activeVfsWorkspaceRef.current;
+    const node = current.nodes[nodeId];
+    if (!node || node.type !== 'file') return 0;
+    const files = vfsNodesToProjectFiles(current.nodes);
+    const targetFile = files.find((f) => f.id === nodeId);
+    if (!targetFile) return 0;
+    return findReferencesToPath(files, targetFile.path).length;
+  }, [activeVfsWorkspaceRef]);
+
+  const issueCountsByFileId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const issue of staticIssues) {
+      if (issue.fileId) {
+        counts[issue.fileId] = (counts[issue.fileId] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [staticIssues]);
+
+  const handleApplyIssueQuickFix = useCallback(
+    (issue: StaticIssue) => {
+      if (!isVfsMode || isEditorReadOnly || !issue.quickFix) return;
+      const current = activeVfsWorkspaceRef.current;
+      const qf = issue.quickFix;
+      if (qf.kind === 'create-file' && qf.targetPath) {
+        const res = createNodesAtPath(current.nodes, null, 'file', qf.targetPath, {
+          contentOverride: '',
+        });
+        if (!res.ok) {
+          showToast(res.error || 'Không thể tạo tệp.', 'warning');
+          return;
+        }
+        const nextState: VfsWorkspaceState = {
+          ...current,
+          nodes: res.nodes,
+          expandedFolderIds: { ...current.expandedFolderIds, ...res.expandedFolderIds },
+          openFileIds: current.openFileIds.includes(res.targetId)
+            ? current.openFileIds
+            : [...current.openFileIds, res.targetId],
+          activeFileId: res.targetId,
+        };
+        commitVfsWorkspace(nextState);
+        scheduleVfsPreviewAndChecks(nextState, true);
+        showToast(`Đã tạo tệp "${qf.targetPath}"`, 'success');
+        return;
+      }
+      if (qf.kind === 'replace-path' && issue.fileId && qf.replacement) {
+        const targetNode = current.nodes[issue.fileId];
+        if (!targetNode || targetNode.type !== 'file') return;
+        const originalContent = targetNode.content || '';
+        const rawRef = qf.rawRef;
+        if (!rawRef) {
+          showToast('Không thể áp dụng sửa nhanh tại dòng này.', 'warning');
+          return;
+        }
+        const nextContent = applyPathQuickFix(originalContent, issue.line, rawRef, qf.replacement);
+        if (nextContent === originalContent) {
+          showToast('Không thể áp dụng sửa nhanh tại dòng này.', 'warning');
+          return;
+        }
+        if (isCollabMode) {
+          const provider = collabProviderRef.current;
+          if (!provider) return;
+          const yText = provider.getFileYText(targetNode.id);
+          if (yText) {
+            yText.doc?.transact(() => {
+              yText.delete(0, yText.length);
+              yText.insert(0, nextContent);
+            });
+          }
+          return;
+        }
+        const nextState: VfsWorkspaceState = {
+          ...current,
+          nodes: {
+            ...current.nodes,
+            [targetNode.id]: {
+              ...targetNode,
+              content: nextContent,
+              updatedAt: Date.now(),
+            },
+          },
+        };
+        commitVfsWorkspace(nextState);
+        scheduleVfsPreviewAndChecks(nextState, true);
+        showToast(`Đã cập nhật đường dẫn thành "${qf.replacement}"`, 'success');
+      }
+    },
+    [isVfsMode, isCollabMode, isEditorReadOnly, activeVfsWorkspaceRef, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const handleGlobalReplaceAll = useCallback(
+    (updates: Array<{ fileId: string; nextContent: string; count: number }>) => {
+      if (!isVfsMode || isEditorReadOnly || updates.length === 0) return;
+      if (isCollabMode) {
+        const provider = collabProviderRef.current;
+        if (!provider) return;
+        const total = updates.reduce((s, u) => s + u.count, 0);
+        for (const u of updates) {
+          const yText = provider.getFileYText(u.fileId);
+          if (yText) {
+            yText.doc?.transact(() => {
+              yText.delete(0, yText.length);
+              yText.insert(0, u.nextContent);
+            });
+          }
+        }
+        showToast(`Đã thay thế ${total} kết quả trong ${updates.length} tệp.`, 'success');
+        return;
+      }
+      const current = vfsWorkspaceRef.current;
+      const nextNodes = { ...current.nodes };
+      let total = 0;
+      for (const u of updates) {
+        const node = nextNodes[u.fileId];
+        if (!node || node.type !== 'file') continue;
+        nextNodes[u.fileId] = {
+          ...node,
+          content: u.nextContent,
+          updatedAt: Date.now(),
+        };
+        total += u.count;
+      }
+      const nextState: VfsWorkspaceState = { ...current, nodes: nextNodes };
+      commitVfsWorkspace(nextState);
+      scheduleVfsPreviewAndChecks(nextState, true);
+      showToast(`Đã thay thế ${total} kết quả trong ${updates.length} tệp.`, 'success');
+    },
+    [isVfsMode, isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
+  );
+
+  const handleZipFilePicked = useCallback(
+    async (file: File) => {
+      try {
+        const buf = await file.arrayBuffer();
+        const result = await parseAndValidateZipBuffer(buf);
+        if (!result.ok || result.files.length === 0) {
+          showToast(result.error || 'Tệp .zip không có dữ liệu hợp lệ.', 'warning');
+          return;
+        }
+        const items: ImportedVfsFileItem[] = result.files.map((f) => ({
+          name: f.path.split('/').pop() || f.path,
+          relativePath: f.path,
+          content: f.kind === 'text' ? f.content ?? '' : '',
+          kind: f.kind,
+          mime: f.mime,
+          data: f.data,
+          size: f.size,
+        }));
+        handleVfsImportFiles(items, null);
+        if (result.skipped.length > 0) {
+          showToast(
+            `Đã bỏ qua ${result.skipped.length} mục không hợp lệ/quá giới hạn trong .zip`,
+            'info'
+          );
+        }
+      } catch (err) {
+        console.error('Lỗi nhập ZIP:', err);
+        showToast('Không thể đọc tệp .zip này.', 'danger');
+      }
+    },
+    [handleVfsImportFiles, showToast]
+  );
+
+  const handleTriggerImportZip = useCallback(() => {
+    if (isEditorReadOnly) {
+      showToast('Bạn đang ở chế độ chỉ xem, không thể nhập tệp .zip.', 'warning');
+      return;
+    }
+    if (zipImportInputRef.current) {
+      zipImportInputRef.current.value = '';
+      zipImportInputRef.current.click();
+    }
+  }, [isEditorReadOnly, showToast]);
+
   const handleSelectPreviewHtmlPage = useCallback(
     (fileId: string) => {
       if (!isVfsMode) return;
@@ -4539,6 +4858,7 @@ export default function App() {
       if (!target || target.type !== 'file' || !isHtmlFileName(target.name)) return;
       if (current.activePreviewHtmlId && current.activePreviewHtmlId !== fileId) {
         setPreviewNavHistory((prev) => [...prev.slice(-29), current.activePreviewHtmlId!]);
+        setPreviewForwardHistory([]);
       }
       const nextState: VfsWorkspaceState = {
         ...current,
@@ -4570,6 +4890,9 @@ export default function App() {
         const targetId = nextHist.pop()!;
         const node = current.nodes[targetId];
         if (node && node.type === 'file' && isHtmlFileName(node.name)) {
+          if (current.activePreviewHtmlId) {
+            setPreviewForwardHistory((f) => [...f.slice(-29), current.activePreviewHtmlId!]);
+          }
           const nextState: VfsWorkspaceState = {
             ...current,
             activePreviewHtmlId: targetId,
@@ -4584,6 +4907,42 @@ export default function App() {
         }
       }
       return nextHist;
+    });
+  }, [
+    isVfsMode,
+    isCollabMode,
+    activeVfsWorkspaceRef,
+    commitCollabVfsWorkspace,
+    commitVfsWorkspace,
+    applyVfsPreviewNow,
+  ]);
+
+  const handleNavigatePreviewForward = useCallback(() => {
+    if (!isVfsMode) return;
+    setPreviewForwardHistory((prev) => {
+      const nextFwd = [...prev];
+      const current = activeVfsWorkspaceRef.current;
+      while (nextFwd.length > 0) {
+        const targetId = nextFwd.pop()!;
+        const node = current.nodes[targetId];
+        if (node && node.type === 'file' && isHtmlFileName(node.name)) {
+          if (current.activePreviewHtmlId) {
+            setPreviewNavHistory((b) => [...b.slice(-29), current.activePreviewHtmlId!]);
+          }
+          const nextState: VfsWorkspaceState = {
+            ...current,
+            activePreviewHtmlId: targetId,
+          };
+          if (isCollabMode) {
+            commitCollabVfsWorkspace(nextState);
+          } else {
+            commitVfsWorkspace(nextState);
+          }
+          applyVfsPreviewNow(nextState, true);
+          return nextFwd;
+        }
+      }
+      return nextFwd;
     });
   }, [
     isVfsMode,
@@ -5005,26 +5364,64 @@ export default function App() {
         setActiveTab('html');
       }
 
+      const buildTemplateVfs = (isExplorerOpen: boolean): VfsWorkspaceState => {
+        if (template.files && template.files.length > 0) {
+          let nodes: Record<string, VfsNode> = {};
+          let expanded: Record<string, boolean> = {};
+          let indexId: string | null = null;
+          for (const f of template.files) {
+            const res = createNodesAtPath(nodes, null, 'file', f.path, {
+              contentOverride: f.kind && f.kind !== 'text' ? '' : f.content ?? '',
+              overwriteExistingFile: true,
+            });
+            if (!res.ok) continue;
+            if (f.kind && f.kind !== 'text' && res.nodes[res.targetId]) {
+              res.nodes[res.targetId] = {
+                ...res.nodes[res.targetId],
+                kind: f.kind,
+                mime: f.mime,
+                data: f.data,
+                size: f.size,
+              };
+            }
+            nodes = res.nodes;
+            expanded = { ...expanded, ...res.expandedFolderIds };
+            if (f.path.toLowerCase() === 'index.html') indexId = res.targetId;
+          }
+          const primaryId = indexId || pickPrimaryHtmlFile(nodes)?.id || Object.keys(nodes)[0] || null;
+          return {
+            version: 1,
+            nodes,
+            activeFileId: primaryId,
+            openFileIds: primaryId ? [primaryId] : [],
+            expandedFolderIds: expanded,
+            activePreviewHtmlId: indexId || pickPrimaryHtmlFile(nodes)?.id || null,
+            isExplorerOpen: true,
+            entry: 'index.html',
+            autoLink: template.autoLink ?? false,
+          };
+        }
+        return createVfsFromTabCodes(nextHtml, nextCss, nextJs, { isExplorerOpen });
+      };
+
       if (activeCollabProject && collabProviderInstance) {
-        const nextVfs = createVfsFromTabCodes(nextHtml, nextCss, nextJs, {
-          isExplorerOpen: collabVfsWorkspaceRef.current.isExplorerOpen,
-        });
+        const nextVfs = buildTemplateVfs(collabVfsWorkspaceRef.current.isExplorerOpen);
         collabProviderInstance.replaceVfsWorkspaceNodes(nextVfs.nodes);
         collabVfsWorkspaceRef.current = nextVfs;
         setCollabVfsWorkspace(nextVfs);
         setIsCollabCodeEmpty(isVfsWorkspaceEmpty(nextVfs));
         setPreviewNavHistory([]);
+        setPreviewForwardHistory([]);
         applyVfsPreviewNow(nextVfs, true);
       } else if (isVfsMode) {
         if (!isSharedView) {
           markPendingKind('tool');
         }
-        const nextVfs = createVfsFromTabCodes(nextHtml, nextCss, nextJs, {
-          isExplorerOpen: vfsWorkspaceRef.current.isExplorerOpen,
-        });
+        const nextVfs = buildTemplateVfs(vfsWorkspaceRef.current.isExplorerOpen);
         hasGuestEditedVfsRef.current = true;
         commitVfsWorkspace(nextVfs);
         setPreviewNavHistory([]);
+        setPreviewForwardHistory([]);
         applyVfsPreviewNow(nextVfs, true);
       } else {
         if (!isSharedView) {
@@ -5113,11 +5510,49 @@ export default function App() {
       ]);
 
       try {
-        const templateVfs = createVfsFromTabCodes(
-          template.htmlCode,
-          template.cssCode || '',
-          template.jsCode || ''
-        );
+        const templateVfs = (() => {
+          if (template.files && template.files.length > 0) {
+            let nodes: Record<string, VfsNode> = {};
+            let expanded: Record<string, boolean> = {};
+            let indexId: string | null = null;
+            for (const f of template.files) {
+              const res = createNodesAtPath(nodes, null, 'file', f.path, {
+                contentOverride: f.kind && f.kind !== 'text' ? '' : f.content ?? '',
+                overwriteExistingFile: true,
+              });
+              if (!res.ok) continue;
+              if (f.kind && f.kind !== 'text' && res.nodes[res.targetId]) {
+                res.nodes[res.targetId] = {
+                  ...res.nodes[res.targetId],
+                  kind: f.kind,
+                  mime: f.mime,
+                  data: f.data,
+                  size: f.size,
+                };
+              }
+              nodes = res.nodes;
+              expanded = { ...expanded, ...res.expandedFolderIds };
+              if (f.path.toLowerCase() === 'index.html') indexId = res.targetId;
+            }
+            const primaryId = indexId || pickPrimaryHtmlFile(nodes)?.id || Object.keys(nodes)[0] || null;
+            return {
+              version: 1 as const,
+              nodes,
+              activeFileId: primaryId,
+              openFileIds: primaryId ? [primaryId] : [],
+              expandedFolderIds: expanded,
+              activePreviewHtmlId: indexId || pickPrimaryHtmlFile(nodes)?.id || null,
+              isExplorerOpen: true,
+              entry: 'index.html',
+              autoLink: template.autoLink ?? false,
+            };
+          }
+          return createVfsFromTabCodes(
+            template.htmlCode,
+            template.cssCode || '',
+            template.jsCode || ''
+          );
+        })();
         const created = await saveProject(targetUserId, {
           title: template.name.slice(0, 60),
           description: template.description || '',
@@ -5125,6 +5560,8 @@ export default function App() {
           htmlCode: template.htmlCode,
           cssCode: template.cssCode || '',
           jsCode: template.jsCode || '',
+          entry: template.files ? 'index.html' : undefined,
+          autoLink: template.autoLink,
           vfsNodes: sanitizeVfsNodesMap(templateVfs.nodes),
           authorEmail: currentUser
             ? formatPublicEmailOrUsername(currentUser.email) || undefined
@@ -6060,6 +6497,13 @@ export default function App() {
               onVfsImportFiles={handleVfsImportFiles}
               onVfsResetSample={handleRequestResetSampleProject}
               onVfsExportZip={handleExportZip}
+              onVfsDuplicateNode={isVfsMode && !isCollabMode ? handleVfsDuplicateNode : undefined}
+              onVfsOpenZipImport={isVfsMode ? handleTriggerImportZip : undefined}
+              getVfsReferenceCount={isVfsMode ? getVfsReferenceCount : undefined}
+              issueCountsByFileId={isVfsMode ? issueCountsByFileId : undefined}
+              autoLink={currentAutoLink}
+              onToggleAutoLink={isVfsMode && !isCollabMode ? handleToggleAutoLink : undefined}
+              onNoticeToast={(msg, variant) => showToast(msg, variant || 'info')}
               isExportingZip={isExportingZip}
             />
           </div>
@@ -6112,12 +6556,19 @@ export default function App() {
               onClearConsole={() => setConsoleMessages([])}
               onJumpToLocation={handleJumpToLocation}
               onInspectorToast={(msg, variant) => showToast(msg, variant || 'info')}
+              onNoticeToast={(msg, variant) => showToast(msg, variant || 'info')}
+              fileIndexMap={compiledPreview.fileIndexMap}
               htmlPages={vfsHtmlPages}
               activeHtmlPageId={compiledPreview.activeHtmlId ?? activeVfsWorkspace.activePreviewHtmlId}
               canNavigateBack={previewNavHistory.length > 0}
               onNavigateBack={handleNavigatePreviewBack}
+              canNavigateForward={previewForwardHistory.length > 0}
+              onNavigateForward={handleNavigatePreviewForward}
+              previewFollowsActiveFile={previewFollowsActiveFile}
+              onTogglePreviewFollowsActiveFile={() => setPreviewFollowsActiveFile((p) => !p)}
               onSelectHtmlPage={handleSelectPreviewHtmlPage}
               onNavigateRelativeLink={handleNavigateRelativeLink}
+              onApplyIssueQuickFix={isVfsMode ? handleApplyIssueQuickFix : undefined}
               isCollabMode={Boolean(activeCollabProject && !isSharedView)}
               syncPreviewEnabled={syncPreviewEnabled}
               onToggleSyncPreview={() => setSyncPreviewEnabled((prev) => !prev)}
@@ -6368,6 +6819,8 @@ export default function App() {
               }
             : undefined
         }
+        onOpenQuickOpen={isVfsMode ? () => setIsQuickOpenOpen(true) : undefined}
+        onOpenGlobalSearch={isVfsMode ? () => setIsGlobalSearchOpen(true) : undefined}
         projects={projects}
         onSelectProject={handleSelectProject}
         isCodeEmpty={isCodeEmpty}
@@ -6637,11 +7090,67 @@ export default function App() {
         isOpen={isDownloadModalOpen}
         onClose={() => setIsDownloadModalOpen(false)}
         defaultTitle={projectTitle}
+        isMultiFileProject={isMultiFileProject}
         getCode={() => {
           const live = getLiveCodes();
           return combineCode(live.html, live.css, live.js);
         }}
+        getSingleHtmlCode={
+          isVfsMode
+            ? () =>
+                buildSingleFileHtmlExport(
+                  activeVfsWorkspaceRef.current.nodes,
+                  activeVfsWorkspaceRef.current.entry || 'index.html',
+                  currentAutoLink
+                )
+            : undefined
+        }
         onExportZip={handleExportZip}
+        onTriggerImportZip={isVfsMode && !isEditorReadOnly ? handleTriggerImportZip : undefined}
+      />
+
+      {/* Hidden ZIP import picker */}
+      <input
+        ref={zipImportInputRef}
+        type="file"
+        accept=".zip,application/zip"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            void handleZipFilePicked(file);
+          }
+        }}
+      />
+
+      {/* Quick Open Modal (Ctrl+P) */}
+      <QuickOpenModal
+        isOpen={isQuickOpenOpen}
+        onClose={() => setIsQuickOpenOpen(false)}
+        files={activeProjectFiles}
+        activeFileId={activeVfsWorkspace.activeFileId}
+        onSelectFile={handleVfsSelectFile}
+      />
+
+      {/* Global Search & Replace Modal (Ctrl+Shift+F) */}
+      <GlobalSearchModal
+        isOpen={isGlobalSearchOpen}
+        onClose={() => setIsGlobalSearchOpen(false)}
+        files={activeProjectFiles}
+        canReplace={isVfsMode && !isEditorReadOnly}
+        onJumpToMatch={(fileId, line, col) => {
+          const target = activeVfsWorkspaceRef.current.nodes[fileId];
+          if (!target) return;
+          handleVfsSelectFile(fileId);
+          const fPath = activeProjectFiles.find((f) => f.id === fileId)?.path || target.name;
+          handleJumpToLocation({
+            tab: getEditorTabForLanguage(getFileLanguageFromName(target.name)),
+            filePath: fPath,
+            line,
+            col,
+          });
+        }}
+        onReplaceAll={handleGlobalReplaceAll}
       />
 
       {/* Guest-to-Login Prompt Modal */}
