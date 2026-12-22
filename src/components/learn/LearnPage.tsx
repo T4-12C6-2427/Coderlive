@@ -14,7 +14,9 @@ import {
   Palette,
   ChevronDown,
   Layers,
-  LayoutGrid
+  LayoutGrid,
+  Search,
+  X
 } from 'lucide-react';
 import { LESSONS } from '../../data/lessons';
 import { JS_LESSONS } from '../../data/lessons-js';
@@ -30,6 +32,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { getCompletedLessons, saveCompletedLessons } from '../../services/learningService';
 import { useAuth } from '../../contexts/AuthContext';
 import { useIsTouch } from '../../hooks/useViewport';
+import { searchLearnContent, LearnSearchResult } from '../../lib/learnSearch';
 
 interface LearnPageProps {
   onBackToEditor: () => void;
@@ -71,14 +74,33 @@ export const LearnPage: React.FC<LearnPageProps> = ({
   const [showCourseSelector, setShowCourseSelector] = useState(false);
   const [activeTab, setActiveTab] = useState<'lessons' | 'cheatSheet'>('lessons');
   const [activeLessonId, setActiveLessonId] = useState<number | string>(1);
-  const [completedLessonIds, setCompletedLessonIds] = useState<(number | string)[]>([]);
+  const [completedMap, setCompletedMap] = useState<Record<CourseId, (number | string)[]>>({
+    html: [],
+    css: [],
+    js: [],
+  });
   const pendingTargetRef = useRef<{ courseId: CourseId; slug: string } | null>(null);
   const lastTargetNonceRef = useRef<number>(0);
 
-  // Track progress counts for all courses to show in dropdown
-  const [htmlCompletedCount, setHtmlCompletedCount] = useState<number>(0);
-  const [cssCompletedCount, setCssCompletedCount] = useState<number>(0);
-  const [jsCompletedCount, setJsCompletedCount] = useState<number>(0);
+  // Unified cross-course search state
+  const [learnSearchQuery, setLearnSearchQuery] = useState('');
+  const [isLearnSearchOpen, setIsLearnSearchOpen] = useState(false);
+  const [localCheatTarget, setLocalCheatTarget] = useState<{
+    courseId: CourseId;
+    entryId: string;
+    nonce: number;
+  } | null>(null);
+  const learnSearchRef = useRef<HTMLDivElement>(null);
+
+  const completedLessonIds = completedMap[activeCourseId];
+  const htmlCompletedCount = completedMap.html.length;
+  const cssCompletedCount = completedMap.css.length;
+  const jsCompletedCount = completedMap.js.length;
+
+  const learnSearchResults = useMemo(
+    () => searchLearnContent(learnSearchQuery, 12),
+    [learnSearchQuery]
+  );
 
   // Trigger ref & coords for portal-based dropdown
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -114,29 +136,65 @@ export const LearnPage: React.FC<LearnPageProps> = ({
     localStorage.setItem('coderlive_active_course', activeCourseId);
   }, [activeCourseId]);
 
-  // Load progress counts for all courses on mount / user change
+  // Load progress for all 3 courses once per user (avoids 3x redundant reads on course switch)
   useEffect(() => {
-    getCompletedLessons(currentUser?.uid, 'html').then((list) => {
-      setHtmlCompletedCount(list.length);
-      if (activeCourseId === 'html') {
-        setCompletedLessonIds(list);
-      }
+    let cancelled = false;
+    const uid = currentUser?.uid;
+    Promise.all([
+      getCompletedLessons(uid, 'html'),
+      getCompletedLessons(uid, 'css'),
+      getCompletedLessons(uid, 'js'),
+    ]).then(([htmlList, cssList, jsList]) => {
+      if (cancelled) return;
+      setCompletedMap({
+        html: htmlList,
+        css: cssList,
+        js: jsList,
+      });
     });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.uid]);
 
-    getCompletedLessons(currentUser?.uid, 'css').then((list) => {
-      setCssCompletedCount(list.length);
-      if (activeCourseId === 'css') {
-        setCompletedLessonIds(list);
+  useEffect(() => {
+    if (!isLearnSearchOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (learnSearchRef.current && !learnSearchRef.current.contains(e.target as Node)) {
+        setIsLearnSearchOpen(false);
       }
-    });
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [isLearnSearchOpen]);
 
-    getCompletedLessons(currentUser?.uid, 'js').then((list) => {
-      setJsCompletedCount(list.length);
-      if (activeCourseId === 'js') {
-        setCompletedLessonIds(list);
+  const handleSelectSearchResult = (item: LearnSearchResult) => {
+    setIsLearnSearchOpen(false);
+    setLearnSearchQuery('');
+    if (item.kind === 'lesson' && item.slug) {
+      pendingTargetRef.current = { courseId: item.courseId, slug: item.slug };
+      setActiveTab('lessons');
+      if (item.courseId !== activeCourseId) {
+        setActiveCourseId(item.courseId);
+      } else {
+        const match = currentLessons.find((l) => l.slug === item.slug);
+        if (match) {
+          pendingTargetRef.current = null;
+          setActiveLessonId(match.id);
+        }
       }
-    });
-  }, [currentUser, activeCourseId]);
+      return;
+    }
+    if (item.kind === 'cheat' && item.entryId) {
+      setActiveCourseId(item.courseId);
+      setActiveTab('cheatSheet');
+      setLocalCheatTarget({
+        courseId: item.courseId,
+        entryId: item.entryId,
+        nonce: Date.now() + Math.random(),
+      });
+    }
+  };
 
   // Handle explicit lesson jump requests from Templates or external callers
   useEffect(() => {
@@ -250,10 +308,10 @@ export const LearnPage: React.FC<LearnPageProps> = ({
       ? completedLessonIds.filter((id) => id !== lessonId)
       : [...completedLessonIds, lessonId];
 
-    setCompletedLessonIds(updated);
-    if (activeCourseId === 'html') setHtmlCompletedCount(updated.length);
-    if (activeCourseId === 'css') setCssCompletedCount(updated.length);
-    if (activeCourseId === 'js') setJsCompletedCount(updated.length);
+    setCompletedMap((prev) => ({
+      ...prev,
+      [activeCourseId]: updated,
+    }));
 
     await saveCompletedLessons(updated, currentUser?.uid, activeCourseId);
   };
@@ -297,9 +355,6 @@ export const LearnPage: React.FC<LearnPageProps> = ({
             <div className="hidden sm:flex items-center gap-1.5 flex-shrink-0">
               <span className="font-semibold text-xs tracking-tight text-primary">
                 Coderlive
-              </span>
-              <span className="text-[9px] font-mono font-semibold tracking-wider uppercase px-1.5 py-0.2 rounded-full bg-accent-soft text-accent border border-[var(--accent-base)]/25">
-                PRO
               </span>
             </div>
           </a>
@@ -388,29 +443,110 @@ export const LearnPage: React.FC<LearnPageProps> = ({
         </div>
       </header>
 
-      {/* Breadcrumb Context Line under Top Bar */}
+      {/* Breadcrumb Context Line + Unified Cross-Course Search */}
       <nav
         aria-label="Đường dẫn điều hướng"
-        className="min-h-[28px] py-1 pl-[max(1rem,var(--safe-left))] pr-[max(1rem,var(--safe-right))] bg-panel border-b border-subtle flex items-center gap-1.5 text-[11px] text-muted select-none flex-shrink-0 overflow-x-auto no-scrollbar whitespace-nowrap"
+        className="py-1.5 sm:py-1 pl-[max(0.75rem,var(--safe-left))] pr-[max(0.75rem,var(--safe-right))] sm:pl-[max(1rem,var(--safe-left))] sm:pr-[max(1rem,var(--safe-right))] bg-panel border-b border-subtle flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-2 text-[11px] text-muted select-none flex-shrink-0 relative z-10"
       >
-        <button
-          onClick={onBackToEditor}
-          className="touch-hit-expand hover:text-primary transition-colors cursor-pointer flex-shrink-0"
-        >
-          Trình soạn thảo
-        </button>
-        <span className="opacity-50 flex-shrink-0">›</span>
-        <span className="text-secondary font-medium flex-shrink-0">Học lập trình</span>
-        <span className="opacity-50 flex-shrink-0">›</span>
-        <span className="text-secondary font-medium flex-shrink-0">{currentCourse.title}</span>
-        {activeTab === 'lessons' && (
-          <>
-            <span className="opacity-50 flex-shrink-0">›</span>
-            <span className="text-primary font-semibold truncate max-w-[200px] sm:max-w-xs">
-              Bài {currentLesson.order}: {currentLesson.title}
-            </span>
-          </>
-        )}
+        <div className="flex items-center gap-1.5 min-w-0 overflow-x-auto no-scrollbar whitespace-nowrap">
+          <button
+            onClick={onBackToEditor}
+            className="touch-hit-expand hover:text-primary transition-colors cursor-pointer flex-shrink-0"
+          >
+            Trình soạn thảo
+          </button>
+          <span className="opacity-50 flex-shrink-0">›</span>
+          <span className="text-secondary font-medium flex-shrink-0">Học lập trình</span>
+          <span className="opacity-50 flex-shrink-0">›</span>
+          <span className="text-secondary font-medium flex-shrink-0">{currentCourse.title}</span>
+          {activeTab === 'lessons' && (
+            <>
+              <span className="opacity-50 flex-shrink-0">›</span>
+              <span className="text-primary font-semibold truncate max-w-[180px] sm:max-w-xs">
+                Bài {currentLesson.order}: {currentLesson.title}
+              </span>
+            </>
+          )}
+        </div>
+
+        <div ref={learnSearchRef} className="relative flex-shrink-0 w-full sm:w-64">
+          <Search
+            className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-muted absolute left-2.5 sm:left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+            strokeWidth={1.75}
+          />
+          <input
+            type="search"
+            inputMode="search"
+            enterKeyHint="search"
+            autoComplete="off"
+            value={learnSearchQuery}
+            onFocus={() => setIsLearnSearchOpen(true)}
+            onChange={(e) => {
+              setLearnSearchQuery(e.target.value);
+              setIsLearnSearchOpen(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setIsLearnSearchOpen(false);
+              } else if (e.key === 'Enter' && learnSearchResults.length > 0) {
+                e.preventDefault();
+                handleSelectSearchResult(learnSearchResults[0]);
+              }
+            }}
+            placeholder="Tìm bài học, thẻ, thuộc tính..."
+            aria-label="Tìm kiếm toàn bộ bài học và bảng tra cứu"
+            className="w-full h-9 sm:h-6 pl-8 sm:pl-7 pr-8 sm:pr-6 text-base sm:text-[11px] bg-elevated border border-default rounded-[var(--radius-sm)] text-primary placeholder-muted outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-base)]"
+          />
+          {learnSearchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setLearnSearchQuery('');
+                setIsLearnSearchOpen(false);
+              }}
+              aria-label="Xóa từ khóa tìm kiếm"
+              className="touch-hit-expand absolute right-2 sm:right-1 top-1/2 -translate-y-1/2 p-1 sm:p-0.5 text-muted hover:text-primary cursor-pointer"
+            >
+              <X className="w-4 h-4 sm:w-3 sm:h-3" />
+            </button>
+          )}
+
+          {isLearnSearchOpen && learnSearchQuery.trim().length > 0 && (
+            <div
+              role="listbox"
+              aria-label="Kết quả tìm kiếm học tập"
+              className="absolute left-0 right-0 sm:left-auto sm:right-0 mt-1 sm:w-80 max-h-72 overflow-y-auto overscroll-contain bg-elevated border border-default rounded-[var(--radius-md)] shadow-[var(--shadow-overlay)] p-1 z-40"
+            >
+              {learnSearchResults.length === 0 ? (
+                <div className="px-3 py-3 text-[11px] text-muted text-center">
+                  Không tìm thấy bài học hoặc mục tra cứu phù hợp.
+                </div>
+              ) : (
+                learnSearchResults.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="option"
+                    onClick={() => handleSelectSearchResult(item)}
+                    className="w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] hover:bg-hover transition-colors flex flex-col gap-0.5 cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-primary truncate">
+                        {item.title}
+                      </span>
+                      <span className="text-[10px] font-mono text-muted flex-shrink-0">
+                        {item.kind === 'lesson' ? 'Bài học' : 'Tra cứu'}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-secondary truncate">
+                      {item.subtitle}
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
       </nav>
 
       {/* Main Learning Hub Body wrapped in ErrorBoundary */}
@@ -444,11 +580,17 @@ export const LearnPage: React.FC<LearnPageProps> = ({
                 course={activeCourseId === 'js' ? 'js' : activeCourseId === 'css' ? 'css' : 'html'}
                 onOpenInEditor={onOpenInEditor}
                 targetEntryId={
-                  cheatSheetTarget && cheatSheetTarget.courseId === activeCourseId
+                  localCheatTarget && localCheatTarget.courseId === activeCourseId
+                    ? localCheatTarget.entryId
+                    : cheatSheetTarget && cheatSheetTarget.courseId === activeCourseId
                     ? cheatSheetTarget.entryId
                     : null
                 }
-                targetNonce={cheatSheetTarget?.nonce}
+                targetNonce={
+                  localCheatTarget && localCheatTarget.courseId === activeCourseId
+                    ? localCheatTarget.nonce
+                    : cheatSheetTarget?.nonce
+                }
                 closeModalNonce={closeMenusNonce}
               />
             </div>

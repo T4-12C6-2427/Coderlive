@@ -96,7 +96,7 @@ export const LessonSidebar: React.FC<LessonSidebarProps> = ({
 
       {/* Search Input */}
       <div className="relative">
-        <Search className="w-3.5 h-3.5 text-muted absolute left-3 top-2.5 pointer-events-none" />
+        <Search className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
         <input
           type="search"
           inputMode="search"
@@ -106,7 +106,7 @@ export const LessonSidebar: React.FC<LessonSidebarProps> = ({
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Tìm bài học, chủ đề hoặc từ khóa..."
           aria-label="Tìm bài học, chủ đề hoặc từ khóa"
-          className="w-full pl-8 pr-3 py-1.5 bg-panel border border-default rounded-[var(--radius-sm)] text-xs text-primary placeholder:text-muted focus:outline-none focus:border-[var(--accent-base)] transition-all"
+          className="w-full min-h-[42px] sm:min-h-0 pl-9 sm:pl-8 pr-3 py-2 sm:py-1.5 bg-panel border border-default rounded-[var(--radius-sm)] text-base sm:text-xs text-primary placeholder:text-muted focus:outline-none focus:border-[var(--accent-base)] transition-all"
         />
       </div>
 

@@ -27,6 +27,9 @@ import {
   buildInspectablePreviewDocument,
   getInspectorThemeColors,
 } from '../lib/domInspectorRuntime';
+import { resolveProject } from '../lib/resolveProject';
+import { resolveLinkParts } from '../lib/projectFileRules';
+import { ProjectFile } from '../types';
 
 export interface TemplatePreviewModalProps {
   template: CodeTemplate | null;
@@ -43,14 +46,42 @@ export interface TemplatePreviewModalProps {
 
 type CodeTab = 'html' | 'css' | 'js';
 
-function buildFullPreviewSrcDoc(template: CodeTemplate): string {
+function templateFilesToProjectFiles(template: CodeTemplate): ProjectFile[] {
+  const now = Date.now();
+  return (template.files || []).map((f, idx) => ({
+    id: `tmpl_${template.id}_${idx}`,
+    path: f.path,
+    kind: f.kind || 'text',
+    mime: f.mime || 'text/plain',
+    content: f.kind && f.kind !== 'text' ? undefined : f.content ?? '',
+    data: f.kind && f.kind !== 'text' ? f.data : undefined,
+    size: f.size ?? (f.content ? f.content.length : 0),
+    updatedAt: now,
+  }));
+}
+
+function buildFullPreviewSrcDoc(
+  template: CodeTemplate,
+  entryPath: string,
+  channelToken: string
+): string {
+  const colors = getInspectorThemeColors();
+  if (template.files && template.files.length > 0) {
+    return resolveProject({
+      files: templateFilesToProjectFiles(template),
+      entryPath,
+      autoLink: template.autoLink ?? false,
+      channelToken,
+      inspectorColors: colors,
+    }).srcDoc;
+  }
+
   const html = template.htmlCode || '';
   const css = template.cssCode || '';
   const rawJs = template.jsCode || '';
   const wrappedJs = rawJs.trim()
     ? `try {\n${rawJs}\n} catch (err) {\n  console.error(err);\n}`
     : '';
-  const colors = getInspectorThemeColors();
 
   return buildInspectablePreviewDocument({
     html,
@@ -81,6 +112,8 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
   const [codeTab, setCodeTab] = useState<CodeTab>('html');
   const [reloadNonce, setReloadNonce] = useState(0);
   const [copiedTab, setCopiedTab] = useState<CodeTab | null>(null);
+  const [activeEntryPath, setActiveEntryPath] = useState<string>('index.html');
+  const previewIframeRef = React.useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
     if (isOpen && template) {
@@ -89,13 +122,43 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
       setCodeTab('html');
       setReloadNonce(0);
       setCopiedTab(null);
+      setActiveEntryPath('index.html');
     }
   }, [isOpen, template?.id]);
 
+  const channelToken = useMemo(
+    () => `tmpl_${template?.id || 'none'}_${activeEntryPath}_${reloadNonce}`,
+    [template?.id, activeEntryPath, reloadNonce]
+  );
+
+  // Cho phép điều hướng liên kết tương đối giữa các trang HTML của mẫu nhiều trang ngay trong modal
+  useEffect(() => {
+    if (!isOpen || !template?.files?.length) return;
+    const handleMessage = (event: MessageEvent) => {
+      if (event.source !== previewIframeRef.current?.contentWindow) return;
+      if (event.origin !== 'null' && event.origin !== window.location.origin) return;
+      const d = event.data;
+      if (!d || typeof d !== 'object' || d.source !== 'coderlive-preview' || d.token !== channelToken) {
+        return;
+      }
+      if (d.sourceType !== 'navigate') return;
+      const rawHref = typeof d.resourceUrl === 'string' ? d.resourceUrl : String(d.message || '');
+      const fromPath = typeof d.url === 'string' ? d.url : activeEntryPath;
+      const parts = resolveLinkParts(fromPath, rawHref);
+      if (parts.isExternal || parts.isHashOnly || !parts.path) return;
+      const target = template.files?.find((f) => f.path.toLowerCase() === parts.path!.toLowerCase());
+      if (target && /\.html?$/i.test(target.path)) {
+        setActiveEntryPath(target.path);
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [isOpen, template, channelToken, activeEntryPath]);
+
   const srcDoc = useMemo(() => {
-    if (!template) return '';
-    return buildFullPreviewSrcDoc(template);
-  }, [template]);
+    if (!template || !isOpen) return '';
+    return buildFullPreviewSrcDoc(template, activeEntryPath, channelToken);
+  }, [template, isOpen, activeEntryPath, channelToken]);
 
   if (!template) return null;
 
@@ -227,6 +290,14 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
               <Code2 className="w-3.5 h-3.5" />
               <span>Xem code</span>
             </button>
+            {viewMode === 'preview' && template.files && template.files.length > 0 && (
+              <span
+                className="hidden sm:inline-block ml-1 px-2 py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel text-[11px] font-mono text-secondary truncate max-w-[140px]"
+                title={`Trang đang xem: /${activeEntryPath}`}
+              >
+                /{activeEntryPath}
+              </span>
+            )}
           </div>
 
           {viewMode === 'preview' ? (
@@ -315,14 +386,15 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
         <div className="flex-1 min-h-0 p-3 flex items-center justify-center overflow-hidden">
           {viewMode === 'preview' ? (
             <div
-              className={`h-full transition-all duration-200 border border-default rounded-[var(--radius-md)] overflow-hidden shadow-[var(--shadow-subtle)] ${
+              className={`h-full transition-[width] duration-200 border border-default rounded-[var(--radius-md)] overflow-hidden shadow-[var(--shadow-subtle)] ${
                 previewViewport === 'mobile' ? 'w-[375px] max-w-full' : 'w-full'
               }`}
             >
               <iframe
-                key={`${template.id}-${reloadNonce}`}
+                ref={previewIframeRef}
+                key={`${template.id}-${activeEntryPath}-${reloadNonce}`}
                 srcDoc={srcDoc}
-                sandbox="allow-scripts"
+                sandbox="allow-scripts allow-modals"
                 title={`Xem trước trực tiếp ${template.name}`}
                 className="w-full h-full border-0 block"
               />

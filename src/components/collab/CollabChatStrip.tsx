@@ -293,13 +293,13 @@ export const CollabChatStrip: React.FC<CollabChatStripProps> = ({
               maxLength={500}
               placeholder="Nhắn nhanh cho nhóm..."
               aria-label="Nhập tin nhắn trò chuyện nhóm"
-              className="flex-1 min-w-0 h-10 sm:h-7 px-2.5 bg-elevated border border-default rounded-[var(--radius-xs)] text-xs text-primary placeholder:text-muted focus:border-[var(--accent-base)] focus:outline-none"
+              className="flex-1 min-w-0 h-11 sm:h-7 px-2.5 bg-elevated border border-default rounded-[var(--radius-xs)] text-base sm:text-xs text-primary placeholder:text-muted focus:border-[var(--accent-base)] focus:outline-none"
             />
             <button
               type="submit"
               disabled={isSending || !draft.trim()}
               aria-label="Gửi tin nhắn"
-              className="touch-target-h h-10 sm:h-7 px-3 sm:px-2.5 rounded-[var(--radius-xs)] bg-accent hover:bg-[var(--accent-hover)] text-accent-on disabled:opacity-40 flex items-center justify-center transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
+              className="touch-target-h min-w-[44px] sm:min-w-0 h-11 sm:h-7 px-3 sm:px-2.5 rounded-[var(--radius-xs)] bg-accent hover:bg-[var(--accent-hover)] text-accent-on disabled:opacity-40 flex items-center justify-center transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
             >
               <Send className="w-3.5 h-3.5" />
             </button>

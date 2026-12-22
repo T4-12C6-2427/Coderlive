@@ -162,12 +162,11 @@
   }
 }
 
-/* 200ms Smooth Theme Cross-fade (Disabled on reduced motion) */
+/* Smooth lightweight theme transitions (avoid box-shadow repaint on global elements) */
 @media (prefers-reduced-motion: no-preference) {
-  html, body, button, input, select, textarea {
-    transition: border-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
-                color 200ms cubic-bezier(0.16, 1, 0.3, 1),
-                box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  button, input, select, textarea {
+    transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+                color 180ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 }
 
@@ -259,11 +258,28 @@
   -webkit-backdrop-filter: var(--panel-backdrop-filter, blur(16px));
 }
 
+.modal-backdrop-blur {
+  backdrop-filter: var(--modal-backdrop-filter, blur(4px));
+  -webkit-backdrop-filter: var(--modal-backdrop-filter, blur(4px));
+}
+
 @media (prefers-reduced-transparency: reduce) {
-  .glass-panel {
+  .glass-panel,
+  .modal-backdrop-blur {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
   }
+}
+
+html[data-perf-tier="low"] .glass-panel,
+html[data-perf-tier="low"] .modal-backdrop-blur {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-perf-tier="balanced"] .modal-backdrop-blur {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 @media (max-width: 767px) and (pointer: coarse) {
@@ -801,12 +817,22 @@ html.is-touch .cm-collab-comment-badge::after {
   .cm-editor .cm-content {
     font-size: max(16px, var(--code-font-size, 16px)) !important;
   }
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='button']):not([type='submit']):not([type='reset']),
+  select,
+  textarea {
+    font-size: max(16px, 1rem);
+  }
 }
 
-/* Yield extra vertical coding lines when virtual keyboard opens on short / landscape phones */
-@media (max-height: 520px) {
-  html.keyboard-open .editor-status-footer {
-    display: none;
+/* Yield extra vertical coding lines whenever virtual keyboard opens on phones/tablets */
+html.keyboard-open .editor-status-footer,
+html.keyboard-open .editor-keyboard-hide {
+  display: none !important;
+}
+
+@media (max-width: 639px) {
+  html.keyboard-open .editor-tab-actions-mobile-collapse {
+    display: none !important;
   }
 }
 

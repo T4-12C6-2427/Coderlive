@@ -60,6 +60,9 @@ export const STAGE1_SYNC_TIMINGS = {
   COMPACTION_UPDATE_THRESHOLD: 30,
   COMPACTION_FORCE_THRESHOLD: 90,
   COMPACTION_IDLE_DELAY_MS: 2500,
+  COMPACTION_CURSOR_OVERLAP_MS: 10_000,
+  VFS_EMIT_THROTTLE_MS: 120,
+  IN_MEMORY_MERGE_THRESHOLD: 25,
   META_TOUCH_THROTTLE_MS: 60_000,
   IME_BUFFER_MAX_MS: 2500,
   HIGH_SESSION_WRITE_THRESHOLD: 250,
@@ -68,6 +71,7 @@ export const STAGE1_SYNC_TIMINGS = {
 export const MAX_CHUNK_BASE64_LENGTH = 850_000;
 export const MAX_SNAPSHOT_BASE64_LENGTH = 920_000;
 export const WARN_SNAPSHOT_BASE64_LENGTH = 720_000;
+const MAX_SEEN_UPDATE_DOC_IDS = 2000;
 
 const OFFLINE_QUEUE_KEY_PREFIX = 'coderlive_collab_offline_queue_v1_';
 
@@ -152,6 +156,21 @@ export function getSnapshotCursor(data: {
   return null;
 }
 
+/**
+ * Lùi con trỏ ISO lại một khoảng an toàn (mặc định 10s) để tránh mất gói cập nhật
+ * khi đồng hồ giữa các thiết bị bị lệch lúc nén snapshot. Trùng lặp đã được khử bởi
+ * seenUpdateDocIds và tính bất biến của Y.applyUpdate.
+ */
+export function shiftIsoCursorBack(
+  cursor: string | null,
+  overlapMs: number = STAGE1_SYNC_TIMINGS.COMPACTION_CURSOR_OVERLAP_MS
+): string | null {
+  if (!cursor || overlapMs <= 0) return cursor;
+  const ms = Date.parse(cursor);
+  if (!Number.isFinite(ms)) return cursor;
+  return new Date(Math.max(0, ms - overlapMs)).toISOString();
+}
+
 export function shouldSkipUpdateChunk(params: {
   docId: string;
   hasPendingWrites: boolean;
@@ -219,9 +238,12 @@ export class CollabProvider {
   private onHighWriteUsage?: (metrics: CollabSessionMetrics) => void;
 
   private fileUndoManagers = new Map<string, Y.UndoManager>();
+  private vfsMetaCache = new Map<string, Omit<VfsNode, 'content' | 'data'>>();
+  private yTextToFileId = new Map<Y.Text, string>();
   private readonly legacyFallbackTimestamp = Date.now();
 
   private isDestroyed = false;
+  private isTearingDown = false;
   private isSynced = false;
   private hasAppliedInitialSnapshot = false;
   private syncState: CollabSyncState = 'connecting';
@@ -240,6 +262,7 @@ export class CollabProvider {
   private remoteApplyRafId: number | null = null;
   private remoteApplyTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private imeFlushSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+  private vfsEmitTimer: ReturnType<typeof setTimeout> | null = null;
   private hasEmittedSizeWarning = false;
   private hasEmittedSizeExceeded = false;
   private hasEmittedHighWriteNotice = false;
@@ -326,6 +349,7 @@ export class CollabProvider {
 
     this.ydoc.on('update', this.handleYDocUpdate);
     this.ydoc.on('afterTransaction', this.handleAfterTransaction);
+    this.yVfsNodes.observe(this.handleVfsMapObserve);
     this.yHtml.observe(this.handleHtmlObserve);
     this.yCss.observe(this.handleCssObserve);
     this.yJs.observe(this.handleJsObserve);
@@ -379,7 +403,12 @@ export class CollabProvider {
     event: Y.YTextEvent,
     tr: Y.Transaction
   ): void {
-    if (this.isDestroyed || !this.hasAppliedInitialSnapshot || tr.origin !== COLLAB_REMOTE_ORIGIN) {
+    if (
+      this.isDestroyed ||
+      this.isTearingDown ||
+      !this.hasAppliedInitialSnapshot ||
+      tr.origin !== COLLAB_REMOTE_ORIGIN
+    ) {
       return;
     }
     if (!this.onRemoteInsert) return;
@@ -413,6 +442,55 @@ export class CollabProvider {
   private handleJsObserve = (event: Y.YTextEvent, tr: Y.Transaction): void => {
     this.emitRemoteDeltaInserts('js', CANONICAL_JS_FILE_ID, event, tr);
   };
+
+  private handleVfsMapObserve = (event: Y.YMapEvent<string>): void => {
+    event.changes.keys.forEach((change, key) => {
+      if (key === YJS_VFS_INIT_KEY) return;
+      if (change.action === 'delete') {
+        const prevMeta = this.vfsMetaCache.get(key);
+        this.vfsMetaCache.delete(key);
+        if (prevMeta?.type === 'file') {
+          this.yTextToFileId.delete(this.getFileYText(prevMeta.id));
+        }
+        return;
+      }
+      const meta = parseVfsNodeMeta(this.yVfsNodes.get(key));
+      if (!meta) return;
+      this.vfsMetaCache.set(key, meta);
+      if (meta.type === 'file') {
+        this.yTextToFileId.set(this.getFileYText(meta.id), meta.id);
+      }
+    });
+  };
+
+  private rebuildVfsCaches(): void {
+    this.vfsMetaCache.clear();
+    this.yTextToFileId.clear();
+    this.yVfsNodes.forEach((raw, key) => {
+      if (key === YJS_VFS_INIT_KEY) return;
+      const meta = parseVfsNodeMeta(raw);
+      if (!meta) return;
+      this.vfsMetaCache.set(key, meta);
+      if (meta.type === 'file') {
+        this.yTextToFileId.set(this.getFileYText(meta.id), meta.id);
+      }
+    });
+  }
+
+  private markSeenUpdateDocId(docId: string): void {
+    if (this.seenUpdateDocIds.has(docId)) return;
+    this.seenUpdateDocIds.add(docId);
+    if (this.seenUpdateDocIds.size > MAX_SEEN_UPDATE_DOC_IDS) {
+      const excess = this.seenUpdateDocIds.size - MAX_SEEN_UPDATE_DOC_IDS;
+      const iter = this.seenUpdateDocIds.values();
+      for (let i = 0; i < excess; i++) {
+        const oldest = iter.next().value;
+        if (oldest !== undefined) {
+          this.seenUpdateDocIds.delete(oldest);
+        }
+      }
+    }
+  }
 
   public setCanEdit(nextCanEdit: boolean): void {
     this.canEdit = nextCanEdit;
@@ -466,7 +544,7 @@ export class CollabProvider {
    * mỗi khung hình animation (requestAnimationFrame).
    */
   private enqueueRemoteBytes(bytesList: Uint8Array[]): void {
-    if (this.isDestroyed || bytesList.length === 0) return;
+    if (this.isDestroyed || this.isTearingDown || bytesList.length === 0) return;
     this.pendingRemoteQueue.push(...bytesList);
     this.lastActivityAt = Date.now();
     this.resetIdleCompactionTimerIfPending();
@@ -475,7 +553,14 @@ export class CollabProvider {
   }
 
   private scheduleRemoteFrameApply(): void {
-    if (this.isDestroyed || this.pendingRemoteQueue.length === 0 || this.isLocalComposing) return;
+    if (
+      this.isDestroyed ||
+      this.isTearingDown ||
+      this.pendingRemoteQueue.length === 0 ||
+      this.isLocalComposing
+    ) {
+      return;
+    }
     if (this.remoteApplyRafId !== null || this.remoteApplyTimeoutId !== null) return;
 
     const flush = () => {
@@ -492,7 +577,14 @@ export class CollabProvider {
   }
 
   private flushRemoteQueue(): void {
-    if (this.isDestroyed || this.pendingRemoteQueue.length === 0 || this.isLocalComposing) return;
+    if (
+      this.isDestroyed ||
+      this.isTearingDown ||
+      this.pendingRemoteQueue.length === 0 ||
+      this.isLocalComposing
+    ) {
+      return;
+    }
     const queued = this.pendingRemoteQueue.splice(0, this.pendingRemoteQueue.length);
 
     this.ydoc.transact(() => {
@@ -546,10 +638,10 @@ export class CollabProvider {
     const nodes: Record<string, VfsNode> = {};
 
     if (isInitialized) {
-      this.yVfsNodes.forEach((raw, key) => {
-        if (key === YJS_VFS_INIT_KEY) return;
-        const meta = parseVfsNodeMeta(raw);
-        if (!meta) return;
+      if (this.vfsMetaCache.size === 0 && this.yVfsNodes.size > 1) {
+        this.rebuildVfsCaches();
+      }
+      this.vfsMetaCache.forEach((meta) => {
         nodes[meta.id] = {
           ...meta,
           ...(meta.type === 'file' ? { content: this.getFileYText(meta.id).toString() } : {}),
@@ -1070,14 +1162,27 @@ export class CollabProvider {
   }
 
   private emitCode(): void {
-    if (this.isDestroyed) return;
-    this.onCodeChange?.(this.getCodeSnapshot());
+    if (this.isDestroyed || this.isTearingDown || !this.onCodeChange) return;
+    this.onCodeChange(this.getCodeSnapshot());
   }
 
   private emitVfsState(): void {
-    if (this.isDestroyed || !this.onVfsChange) return;
+    if (this.isDestroyed || this.isTearingDown || !this.onVfsChange) return;
+    if (this.vfsEmitTimer) {
+      clearTimeout(this.vfsEmitTimer);
+      this.vfsEmitTimer = null;
+    }
     const snap = this.getVfsNodesSnapshot();
     this.onVfsChange(snap.nodes, snap.isInitialized);
+  }
+
+  private scheduleVfsStateEmit(): void {
+    if (this.isDestroyed || this.isTearingDown || !this.onVfsChange) return;
+    if (this.vfsEmitTimer) return;
+    this.vfsEmitTimer = setTimeout(() => {
+      this.vfsEmitTimer = null;
+      this.emitVfsState();
+    }, STAGE1_SYNC_TIMINGS.VFS_EMIT_THROTTLE_MS);
   }
 
   private saveOfflineQueueSync(): void {
@@ -1162,7 +1267,7 @@ export class CollabProvider {
     this.unsubUpdates = onSnapshot(
       updatesQuery,
       (querySnap) => {
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.isTearingDown) return;
 
         const incomingBytes: Uint8Array[] = [];
         let docReadBytes = 0;
@@ -1173,6 +1278,7 @@ export class CollabProvider {
           if (change.type === 'removed') {
             this.knownServerUpdateIds.delete(docId);
             this.knownUpdateCreatedAt.delete(docId);
+            this.seenUpdateDocIds.delete(docId);
             return;
           }
           if (change.type === 'added' || change.type === 'modified') {
@@ -1192,11 +1298,11 @@ export class CollabProvider {
                 seenDocIds: this.seenUpdateDocIds,
               })
             ) {
-              this.seenUpdateDocIds.add(docId);
+              this.markSeenUpdateDocId(docId);
               return;
             }
 
-            this.seenUpdateDocIds.add(docId);
+            this.markSeenUpdateDocId(docId);
             const b64 = data?.updateBase64;
             if (typeof b64 === 'string' && b64.length > 0) {
               changedCount += 1;
@@ -1238,7 +1344,7 @@ export class CollabProvider {
         }
       },
       (error: any) => {
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.isTearingDown) return;
         this.updatesListenerErrored = true;
         console.error('[CollabProvider:updates] Lỗi đồng bộ cập nhật:', error);
         if (error?.code === 'permission-denied') {
@@ -1304,7 +1410,7 @@ export class CollabProvider {
       this.unsubSnapshot = onSnapshot(
         snapRef,
         (docSnap) => {
-          if (this.isDestroyed || !docSnap.exists()) return;
+          if (this.isDestroyed || this.isTearingDown || !docSnap.exists()) return;
           if (docSnap.metadata.hasPendingWrites) return;
           const data = docSnap.data();
           if (typeof data?.clientId === 'number' && data.clientId === this.localClientId) return;
@@ -1330,8 +1436,8 @@ export class CollabProvider {
         }
       );
 
-      // 3. Chỉ truy vấn & đăng ký các gói cập nhật MỚI HƠN bản chụp (cursor startAfter)
-      this.attachUpdatesListener(this.lastUpdateCursor || this.snapshotCursor);
+      // 3. Chỉ truy vấn & đăng ký các gói cập nhật MỚI HƠN bản chụp (có khoảng đệm chống lệch đồng hồ)
+      this.attachUpdatesListener(shiftIsoCursorBack(this.lastUpdateCursor || this.snapshotCursor));
 
       if (restoredOffline && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
         void this.flushPendingUpdates();
@@ -1345,14 +1451,15 @@ export class CollabProvider {
   }
 
   private handleAfterTransaction = (tr: Y.Transaction): void => {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || this.isTearingDown) return;
     const changed = tr.changedParentTypes as unknown as Map<unknown, unknown[]>;
     const canonicalChanged =
       changed.has(this.yHtml) || changed.has(this.yCss) || changed.has(this.yJs);
-    if (canonicalChanged) {
+    if (canonicalChanged && this.onCodeChange) {
       this.emitCode();
     }
 
+    const vfsMapChanged = changed.has(this.yVfsNodes);
     let hasAnyTextChange = canonicalChanged;
     if (!hasAnyTextChange) {
       for (const key of changed.keys()) {
@@ -1363,8 +1470,11 @@ export class CollabProvider {
       }
     }
 
-    if (changed.has(this.yVfsNodes) || hasAnyTextChange) {
+    // Thay đổi cấu trúc thư mục/tệp -> cập nhật ngay; chỉ gõ chữ -> gộp 120ms để tránh re-render toàn App mỗi phím
+    if (vfsMapChanged) {
       this.emitVfsState();
+    } else if (hasAnyTextChange) {
+      this.scheduleVfsStateEmit();
     }
 
     if (
@@ -1376,15 +1486,8 @@ export class CollabProvider {
         if (!(type instanceof Y.Text)) return;
         if (type === this.yHtml || type === this.yCss || type === this.yJs) return;
 
-        let matchedNode: ReturnType<typeof parseVfsNodeMeta> = null;
-        for (const [key, raw] of this.yVfsNodes.entries()) {
-          if (key === YJS_VFS_INIT_KEY) continue;
-          const meta = parseVfsNodeMeta(raw);
-          if (meta && meta.type === 'file' && this.getFileYText(meta.id) === type) {
-            matchedNode = meta;
-            break;
-          }
-        }
+        const fileId = this.yTextToFileId.get(type);
+        const matchedNode = fileId ? this.vfsMetaCache.get(fileId) : undefined;
         if (!matchedNode) return;
         const tab = getEditorTabForLanguage(getFileLanguageFromName(matchedNode.name));
         for (const ev of events) {
@@ -1398,11 +1501,12 @@ export class CollabProvider {
 
   /**
    * Gửi đầu đợt gần như tức thì (16ms, không chờ mạng trong luồng gõ), sau đó gộp các thay đổi
-   * liên tiếp trong ~75ms bằng Y.mergeUpdates để giảm mạnh số lượt ghi Firestore.
+   * liên tiếp trong ~85ms bằng Y.mergeUpdates để giảm mạnh số lượt ghi Firestore.
    */
   private handleYDocUpdate = (update: Uint8Array, origin: unknown): void => {
     if (
       this.isDestroyed ||
+      this.isTearingDown ||
       origin === COLLAB_REMOTE_ORIGIN ||
       origin === COLLAB_OFFLINE_RESTORE_ORIGIN ||
       !this.canEdit
@@ -1414,6 +1518,9 @@ export class CollabProvider {
     this.resetIdleCompactionTimerIfPending();
 
     this.pendingUpdates.push(update);
+    if (this.pendingUpdates.length >= STAGE1_SYNC_TIMINGS.IN_MEMORY_MERGE_THRESHOLD) {
+      this.pendingUpdates = [Y.mergeUpdates(this.pendingUpdates)];
+    }
     this.metrics.pendingLocalUpdates = this.pendingUpdates.length;
     this.scheduleOfflineBackup();
 
@@ -1532,12 +1639,12 @@ export class CollabProvider {
   };
 
   private handleNetworkOnline = (): void => {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || this.isTearingDown) return;
     void this.handleReconnect();
   };
 
   private handleNetworkOffline = (): void => {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || this.isTearingDown) return;
     this.saveOfflineQueueSync();
     this.setSyncState('offline');
   };
@@ -1605,11 +1712,11 @@ export class CollabProvider {
         }
       }
 
-      const catchUpCursor = this.lastUpdateCursor || this.snapshotCursor;
+      const catchUpCursor = shiftIsoCursorBack(this.lastUpdateCursor || this.snapshotCursor);
       const catchUpQuery = this.buildUpdatesQuery(catchUpCursor);
       if (catchUpQuery) {
         const missedSnap = await getDocs(catchUpQuery);
-        if (this.isDestroyed) return;
+        if (this.isDestroyed || this.isTearingDown) return;
 
         let readBytes = 0;
         let readDocs = 0;
@@ -1627,11 +1734,11 @@ export class CollabProvider {
               seenDocIds: this.seenUpdateDocIds,
             })
           ) {
-            this.seenUpdateDocIds.add(docId);
+            this.markSeenUpdateDocId(docId);
             return;
           }
 
-          this.seenUpdateDocIds.add(docId);
+          this.markSeenUpdateDocId(docId);
           const b64 = data?.updateBase64;
           if (typeof b64 === 'string' && b64.length > 0) {
             readDocs += 1;
@@ -1653,7 +1760,9 @@ export class CollabProvider {
       }
 
       if (this.updatesListenerErrored || !this.unsubUpdates) {
-        this.attachUpdatesListener(this.lastUpdateCursor || this.snapshotCursor);
+        this.attachUpdatesListener(
+          shiftIsoCursorBack(this.lastUpdateCursor || this.snapshotCursor)
+        );
       }
     } catch (err) {
       console.warn('[CollabProvider:catchUp] Không thể chạy đồng bộ bù sau kết nối lại:', err);
@@ -1726,7 +1835,7 @@ export class CollabProvider {
     const chunkId = `u_${Date.now().toString(36)}_${nextSeq}_${Math.random()
       .toString(36)
       .slice(2, 7)}`;
-    this.seenUpdateDocIds.add(chunkId);
+    this.markSeenUpdateDocId(chunkId);
     this.inFlightBatch = [merged];
     this.saveOfflineQueueSync();
 
@@ -1842,9 +1951,6 @@ export class CollabProvider {
       const watermarkAt =
         maxIncludedCreatedAt && maxIncludedCreatedAt > now ? maxIncludedCreatedAt : now;
 
-      this.lastAppliedSnapshotStamp = now;
-      this.snapshotCursor = watermarkAt;
-
       await setDoc(doc(db, 'collabProjects', this.projectId, 'snapshots', 'latest'), {
         stateBase64,
         updatedBy: this.userId,
@@ -1852,6 +1958,9 @@ export class CollabProvider {
         clientId: this.localClientId,
         watermarkAt,
       });
+      // Chỉ cập nhật con trỏ cục bộ sau khi ghi snapshot lên máy chủ thành công
+      this.lastAppliedSnapshotStamp = now;
+      this.snapshotCursor = watermarkAt;
       this.recordWrite('snapshot', 1, stateBase64.length);
       this.metrics.compactionsCount += 1;
 
@@ -1875,6 +1984,7 @@ export class CollabProvider {
         for (const id of chunkIds) {
           this.knownServerUpdateIds.delete(id);
           this.knownUpdateCreatedAt.delete(id);
+          this.seenUpdateDocIds.delete(id);
         }
       }
     } catch (error) {
@@ -1899,7 +2009,15 @@ export class CollabProvider {
   }
 
   public async destroy(): Promise<void> {
-    if (this.isDestroyed) return;
+    if (this.isDestroyed || this.isTearingDown) return;
+    // Khóa ngay lập tức mọi callback onSnapshot / timer / emit mới trong lúc đang đóng phiên
+    this.isTearingDown = true;
+
+    this.unsubUpdates?.();
+    this.unsubSnapshot?.();
+    this.unsubUpdates = null;
+    this.unsubSnapshot = null;
+
     this.clearFlushTimers();
     if (this.idleCompactionTimer) {
       clearTimeout(this.idleCompactionTimer);
@@ -1912,6 +2030,10 @@ export class CollabProvider {
     if (this.imeFlushSafetyTimer) {
       clearTimeout(this.imeFlushSafetyTimer);
       this.imeFlushSafetyTimer = null;
+    }
+    if (this.vfsEmitTimer) {
+      clearTimeout(this.vfsEmitTimer);
+      this.vfsEmitTimer = null;
     }
     if (this.remoteApplyRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.remoteApplyRafId);
@@ -1927,13 +2049,13 @@ export class CollabProvider {
       this.retryTimer = null;
     }
 
-    // Gửi nốt các thay đổi chưa kịp đẩy trước khi hủy tài liệu Y.Doc
+    // Chỉ đẩy phần pendingUpdates chưa gửi (tránh nhân đôi inFlightBatch đang trên đường ghi)
     if ((this.pendingUpdates.length > 0 || this.inFlightBatch.length > 0) && this.canEdit && db) {
       this.saveOfflineQueueSync();
       try {
         if (this.isFlushing) {
-          const remaining = [...this.inFlightBatch, ...this.pendingUpdates.splice(0, this.pendingUpdates.length)];
-          if (remaining.length > 0) {
+          if (this.pendingUpdates.length > 0) {
+            const remaining = this.pendingUpdates.splice(0, this.pendingUpdates.length);
             const merged = remaining.length === 1 ? remaining[0] : Y.mergeUpdates(remaining);
             const updateBase64 = uint8ToBase64(merged);
             if (updateBase64.length <= MAX_CHUNK_BASE64_LENGTH) {
@@ -1941,6 +2063,7 @@ export class CollabProvider {
               const chunkId = `u_${Date.now().toString(36)}_${nextSeq}_${Math.random()
                 .toString(36)
                 .slice(2, 7)}`;
+              this.markSeenUpdateDocId(chunkId);
               await setDoc(doc(db, 'collabProjects', this.projectId, 'updates', chunkId), {
                 updateBase64,
                 authorId: this.userId,
@@ -1948,7 +2071,6 @@ export class CollabProvider {
                 clientId: this.localClientId,
                 seq: nextSeq,
               });
-              this.inFlightBatch = [];
               this.knownServerUpdateIds.add(chunkId);
               this.saveOfflineQueueSync();
             }
@@ -1986,17 +2108,16 @@ export class CollabProvider {
       window.removeEventListener('beforeunload', this.handlePageUnload);
     }
 
-    this.unsubUpdates?.();
-    this.unsubSnapshot?.();
-    this.unsubUpdates = null;
-    this.unsubSnapshot = null;
-
+    this.yVfsNodes.unobserve(this.handleVfsMapObserve);
     this.yHtml.unobserve(this.handleHtmlObserve);
     this.yCss.unobserve(this.handleCssObserve);
     this.yJs.unobserve(this.handleJsObserve);
     this.ydoc.off('update', this.handleYDocUpdate);
     this.ydoc.off('afterTransaction', this.handleAfterTransaction);
 
+    this.vfsMetaCache.clear();
+    this.yTextToFileId.clear();
+    this.seenUpdateDocIds.clear();
     this.undoManagers.html.destroy();
     this.undoManagers.css.destroy();
     this.undoManagers.js.destroy();

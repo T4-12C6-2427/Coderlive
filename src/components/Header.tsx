@@ -521,7 +521,7 @@ export const Header: React.FC<HeaderProps> = ({
                       }
                     }}
                     maxLength={60}
-                    className="px-2 py-0.5 h-6.5 bg-panel border border-[var(--accent-base)] rounded-[var(--radius-xs)] text-xs font-medium text-primary focus:outline-none w-full"
+                    className="px-2 py-1 sm:py-0.5 h-9 sm:h-6.5 bg-panel border border-[var(--accent-base)] rounded-[var(--radius-xs)] text-base sm:text-xs font-medium text-primary focus:outline-none w-full"
                   />
                   <button
                     onMouseDown={handleFinishEditingTitle}

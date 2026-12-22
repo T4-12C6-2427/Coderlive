@@ -1,5 +1,6 @@
 import { ThemePreset, ThemeSettings, RadiusStyle, DensityStyle, FpsCorner } from '../types/theme';
 import { migrateLegacyStorageKeys } from './storageMigration';
+import { setPerfGovernorConfig } from './adaptivePerformance';
 
 export const THEME_PRESETS: ThemePreset[] = [
   {
@@ -1503,6 +1504,7 @@ export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
   activeEffects: [],
   effectConfigs: {},
   batterySaver: false,
+  autoPerfDegrade: true,
   mouseWind: true,
   clickBurst: true,
   collabHighlightInserts: true,
@@ -1941,6 +1943,13 @@ export function applyThemeToDom(settings: ThemeSettings): void {
   for (const [key, value] of Object.entries(vars)) {
     root.style.setProperty(key, value);
   }
+
+  // Re-apply adaptive FPS tier blur limits after theme variables update
+  setPerfGovernorConfig({
+    enabled: settings.autoPerfDegrade !== false,
+    batterySaver: Boolean(settings.batterySaver),
+    enableBlur: settings.enableBlur !== false,
+  });
 }
 
 const VALID_FPS_CORNERS: readonly FpsCorner[] = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];

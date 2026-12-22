@@ -10,6 +10,12 @@ import {
   StoredBgImageMeta,
   subscribeBgImageChanged,
 } from '../../lib/background/imageStorage';
+import {
+  getCurrentPerfTier,
+  PERF_TIER_PROFILES,
+  PerfTier,
+  subscribePerfTier,
+} from '../../lib/adaptivePerformance';
 
 interface BackgroundLayerProps {
   isTestPatternActive?: boolean;
@@ -26,6 +32,12 @@ export const BackgroundLayer: React.FC<BackgroundLayerProps> = ({ isTestPatternA
     if (typeof window === 'undefined' || !window.matchMedia) return false;
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   });
+
+  // Theo dõi mức hiệu năng thích ứng (high / balanced / low)
+  const [perfTier, setPerfTier] = useState<PerfTier>(() => getCurrentPerfTier());
+  useEffect(() => {
+    return subscribePerfTier(setPerfTier);
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -164,7 +176,8 @@ export const BackgroundLayer: React.FC<BackgroundLayerProps> = ({ isTestPatternA
       {resolvedBgMeta?.url && (() => {
         const fit = settings.customBgFit || 'cover';
         const opacity = Math.max(0, Math.min(1, settings.customBgOpacity ?? 0.5));
-        const blurPx = Math.max(0, Math.min(24, settings.customBgBlur ?? 0));
+        const requestedBlurPx = Math.max(0, Math.min(24, settings.customBgBlur ?? 0));
+        const blurPx = Math.min(requestedBlurPx, PERF_TIER_PROFILES[perfTier].maxBgBlurPx);
         const scaleComp = blurPx > 0 && fit !== 'tile' ? 1 + blurPx * 0.004 : 1;
 
         return (
@@ -181,7 +194,8 @@ export const BackgroundLayer: React.FC<BackgroundLayerProps> = ({ isTestPatternA
               backgroundSize: fit === 'tile' ? 'auto' : fit,
               opacity,
               filter: blurPx > 0 ? `blur(${blurPx}px)` : undefined,
-              transform: scaleComp !== 1 ? `scale(${scaleComp})` : undefined,
+              transform: scaleComp !== 1 ? `translateZ(0) scale(${scaleComp})` : 'translateZ(0)',
+              contain: 'strict',
               transition: 'opacity 160ms ease',
             }}
           />
@@ -216,6 +230,7 @@ export const BackgroundLayer: React.FC<BackgroundLayerProps> = ({ isTestPatternA
           width: '100%',
           height: '100%',
           pointerEvents: 'none',
+          willChange: activeEffects.length > 0 ? 'contents' : undefined,
         }}
       />
 

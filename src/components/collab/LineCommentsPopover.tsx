@@ -387,13 +387,13 @@ export const LineCommentsPopover: React.FC<LineCommentsPopoverProps> = ({
                       placeholder="Trả lời bình luận..."
                       maxLength={800}
                       aria-label={`Trả lời bình luận của ${comment.authorName}`}
-                      className="flex-1 min-w-0 h-10 sm:h-7 px-2 bg-elevated border border-default rounded-[var(--radius-xs)] text-[11px] text-primary placeholder:text-muted focus:border-[var(--accent-base)] focus:outline-none"
+                      className="flex-1 min-w-0 h-11 sm:h-7 px-2.5 sm:px-2 bg-elevated border border-default rounded-[var(--radius-xs)] text-base sm:text-[11px] text-primary placeholder:text-muted focus:border-[var(--accent-base)] focus:outline-none"
                     />
                     <button
                       type="submit"
                       disabled={isBusy || !(replyDrafts[comment.id] || '').trim()}
                       aria-label="Gửi trả lời"
-                      className="touch-target-h h-10 sm:h-7 px-3 sm:px-2 rounded-[var(--radius-xs)] bg-accent text-accent-on hover:bg-[var(--accent-hover)] disabled:opacity-40 text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap flex-shrink-0"
+                      className="touch-target-h min-w-[44px] sm:min-w-0 h-11 sm:h-7 px-3 sm:px-2 rounded-[var(--radius-xs)] bg-accent text-accent-on hover:bg-[var(--accent-hover)] disabled:opacity-40 text-[11px] font-medium flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap flex-shrink-0"
                     >
                       <Send className="w-3 h-3" />
                     </button>
@@ -425,7 +425,7 @@ export const LineCommentsPopover: React.FC<LineCommentsPopoverProps> = ({
           maxLength={1000}
           placeholder={`Thêm bình luận cho dòng ${selectedLine}...`}
           aria-label={`Nội dung bình luận cho dòng ${selectedLine}`}
-          className="w-full p-2 bg-elevated border border-default rounded-[var(--radius-xs)] text-xs text-primary placeholder:text-muted focus:border-[var(--accent-base)] focus:outline-none resize-none"
+          className="w-full p-2.5 sm:p-2 bg-elevated border border-default rounded-[var(--radius-xs)] text-base sm:text-xs text-primary placeholder:text-muted focus:border-[var(--accent-base)] focus:outline-none resize-none"
         />
         <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] text-muted">
@@ -434,7 +434,7 @@ export const LineCommentsPopover: React.FC<LineCommentsPopoverProps> = ({
           <button
             type="submit"
             disabled={submitting || !newCommentText.trim()}
-            className="touch-target-h h-7 px-3 rounded-[var(--radius-xs)] bg-accent hover:bg-[var(--accent-hover)] text-accent-on font-medium text-[11px] flex items-center gap-1.5 disabled:opacity-45 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
+            className="touch-target-h min-h-[40px] sm:min-h-0 sm:h-7 px-3 rounded-[var(--radius-xs)] bg-accent hover:bg-[var(--accent-hover)] text-accent-on font-medium text-xs sm:text-[11px] flex items-center gap-1.5 disabled:opacity-45 transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
           >
             <Send className="w-3 h-3" />
             <span>Gửi bình luận</span>

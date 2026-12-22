@@ -109,6 +109,8 @@ export function aggregatePresenceSessions(
       color: primary.color,
       role: primary.role,
       tab: primary.tab,
+      activeFileId: primary.activeFileId ?? null,
+      activeFilePath: primary.activeFilePath ?? null,
       isTyping,
       isIdle,
       idleMinutes,
@@ -144,6 +146,8 @@ export class PresenceManager {
   private color: string;
   private role: CollabRole;
   private currentTab: EditorTab;
+  private activeFileId: string | null = null;
+  private activeFilePath: string | null = null;
   private currentCursor: PresenceCursor | null = null;
   private currentSelection: PresenceSelection | null = null;
   private typingUntil = 0;
@@ -172,12 +176,14 @@ export class PresenceManager {
   private lastCursorEmitAt = 0;
   private pendingCursorPayload: {
     tab: EditorTab;
-    cursor: PresenceCursor | null;
-    selection: PresenceSelection | null;
+    anchorIndex: number;
+    headIndex: number;
+    ytext: Y.Text;
   } | null = null;
   private cursorThrottleTimer: ReturnType<typeof setTimeout> | null = null;
 
   private lastStateEmitAt = 0;
+  private lastEmittedStateSig = '';
   private stateEmitThrottleTimer: ReturnType<typeof setTimeout> | null = null;
 
   private lastActivityEmitAt = 0;
@@ -269,6 +275,12 @@ export class PresenceManager {
               photoURL: typeof raw.photoURL === 'string' ? raw.photoURL : null,
               color: typeof raw.color === 'string' && raw.color ? raw.color : '#4F46E5',
               tab: raw.tab === 'css' || raw.tab === 'js' ? raw.tab : 'html',
+              activeFileId:
+                typeof raw.activeFileId === 'string' && raw.activeFileId ? raw.activeFileId : null,
+              activeFilePath:
+                typeof raw.activeFilePath === 'string' && raw.activeFilePath
+                  ? raw.activeFilePath
+                  : null,
               cursor: raw.cursor && raw.cursor.anchor && raw.cursor.head ? raw.cursor : null,
               selection:
                 raw.selection && typeof raw.selection.isEmpty === 'boolean'
@@ -304,11 +316,22 @@ export class PresenceManager {
     );
 
     this.idleCheckTimer = setInterval(() => {
-      if (!this.isDestroyed) {
-        this.emitAggregatedState();
-      }
+      if (this.isDestroyed) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      this.emitAggregatedState(false);
     }, IDLE_RECHECK_INTERVAL_MS);
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    }
   }
+
+  private handleVisibilityChange = (): void => {
+    if (this.isDestroyed) return;
+    if (typeof document !== 'undefined' && !document.hidden) {
+      this.emitAggregatedState(false);
+    }
+  };
 
   private buildLocalSessionPayload(): PresenceSession {
     return stripUndefined({
@@ -318,6 +341,8 @@ export class PresenceManager {
       photoURL: this.photoURL,
       color: this.color,
       tab: this.currentTab,
+      activeFileId: this.activeFileId,
+      activeFilePath: this.activeFilePath,
       cursor: this.currentCursor,
       selection: this.currentSelection,
       typingUntil: this.typingUntil,
@@ -335,6 +360,8 @@ export class PresenceManager {
       photoURL: this.photoURL ?? null,
       color: this.color,
       tab: this.currentTab,
+      activeFileId: this.activeFileId ?? null,
+      activeFilePath: this.activeFilePath ?? null,
       cursor: this.currentCursor ?? null,
       selection: this.currentSelection ?? null,
       typingUntil: this.typingUntil,
@@ -457,22 +484,47 @@ export class PresenceManager {
     }
   }
 
-  private emitAggregatedState(): void {
+  private buildAggregatedStateSig(
+    onlineUsers: PresenceUser[],
+    remoteSessions: PresenceSession[]
+  ): string {
+    const userSig = onlineUsers
+      .map(
+        (u) =>
+          `${u.uid}|${u.name}|${u.photoURL ?? ''}|${u.color}|${u.role}|${u.tab}|${u.activeFileId ?? ''}|${u.activeFilePath ?? ''}|${u.isTyping ? 1 : 0}|${u.isIdle ? 1 : 0}|${u.idleMinutes}|${u.sessionCount}|${u.primarySessionId}`
+      )
+      .join(';');
+    const remoteSig = remoteSessions
+      .map(
+        (s) =>
+          `${s.sessionId}|${s.tab}|${s.activeFileId ?? ''}|${s.activeFilePath ?? ''}|${s.role}|${s.isLockHolder ? 1 : 0}|${s.lockClaimedAt}|${s.typingUntil}|${s.selection?.isEmpty ? 1 : 0}:${s.selection?.length ?? 0}|${s.cursor ? JSON.stringify(s.cursor) : ''}`
+      )
+      .join(';');
+    return `${userSig}##${remoteSig}`;
+  }
+
+  private emitAggregatedState(force = true): void {
     if (this.isDestroyed) return;
-    this.lastStateEmitAt = Date.now();
+    const now = Date.now();
+    this.lastStateEmitAt = now;
     const { onlineUsers, remoteSessions } = aggregatePresenceSessions(
       this.rawSessionsMap.values(),
       this.sessionId,
       this.uid,
-      this.lastStateEmitAt
+      now
     );
+    const sig = this.buildAggregatedStateSig(onlineUsers, remoteSessions);
+    if (!force && sig === this.lastEmittedStateSig) {
+      return;
+    }
+    this.lastEmittedStateSig = sig;
     this.onStateChange?.({ onlineUsers, remoteSessions });
   }
 
-  private writeLocalPatch(patch: Record<string, any>): void {
+  private writeLocalPatch(patch: Record<string, any>, emitIfChangedOnly = false): void {
     if (this.isDestroyed) return;
     this.rawSessionsMap.set(this.sessionId, this.buildLocalSessionPayload());
-    this.emitAggregatedState();
+    this.emitAggregatedState(!emitIfChangedOnly);
 
     if (!rtdb || !this.isConnected) return;
     const mySessionRef = ref(rtdb, `presence/${this.projectId}/${this.sessionId}`);
@@ -491,6 +543,24 @@ export class PresenceManager {
       selection: null,
       lastActive: this.lastActive,
     });
+  }
+
+  public updateActiveFile(fileId: string | null, filePath: string | null): void {
+    if (this.isDestroyed) return;
+    const nextId = fileId || null;
+    const nextPath = filePath || null;
+    if (this.activeFileId === nextId && this.activeFilePath === nextPath) return;
+    this.activeFileId = nextId;
+    this.activeFilePath = nextPath;
+    this.lastActive = Date.now();
+    this.writeLocalPatch(
+      {
+        activeFileId: nextId,
+        activeFilePath: nextPath,
+        lastActive: this.lastActive,
+      },
+      true
+    );
   }
 
   public updateRole(role: CollabRole): void {
@@ -533,15 +603,11 @@ export class PresenceManager {
     }
   }
 
-  public updateCursor(tab: EditorTab, anchorIndex: number, headIndex: number, ytext: Y.Text): void {
-    if (this.isDestroyed) return;
-    if (this.hideOwnCursor) {
-      this.currentTab = tab;
-      this.currentCursor = null;
-      this.currentSelection = null;
-      this.markActivity();
-      return;
-    }
+  private encodeCursorPayload(
+    anchorIndex: number,
+    headIndex: number,
+    ytext: Y.Text
+  ): { cursor: PresenceCursor; selection: PresenceSelection } {
     const maxLen = ytext.length;
     const safeAnchor = Math.max(0, Math.min(anchorIndex, maxLen));
     const safeHead = Math.max(0, Math.min(headIndex, maxLen));
@@ -561,13 +627,23 @@ export class PresenceManager {
       isEmpty: safeAnchor === safeHead,
       length: Math.abs(safeHead - safeAnchor),
     };
+    return { cursor, selection };
+  }
+
+  public updateCursor(tab: EditorTab, anchorIndex: number, headIndex: number, ytext: Y.Text): void {
+    if (this.isDestroyed) return;
+    if (this.hideOwnCursor) {
+      this.currentTab = tab;
+      this.currentCursor = null;
+      this.currentSelection = null;
+      this.markActivity();
+      return;
+    }
 
     this.currentTab = tab;
-    this.currentCursor = cursor;
-    this.currentSelection = selection;
     this.lastActive = Date.now();
 
-    const now = Date.now();
+    const now = this.lastActive;
     const elapsed = now - this.lastCursorEmitAt;
 
     if (elapsed >= CURSOR_THROTTLE_MS) {
@@ -577,14 +653,21 @@ export class PresenceManager {
         clearTimeout(this.cursorThrottleTimer);
         this.cursorThrottleTimer = null;
       }
-      this.writeLocalPatch({
-        tab,
-        cursor,
-        selection,
-        lastActive: this.lastActive,
-      });
+      const { cursor, selection } = this.encodeCursorPayload(anchorIndex, headIndex, ytext);
+      this.currentCursor = cursor;
+      this.currentSelection = selection;
+      this.writeLocalPatch(
+        {
+          tab,
+          cursor,
+          selection,
+          lastActive: this.lastActive,
+        },
+        true
+      );
     } else {
-      this.pendingCursorPayload = { tab, cursor, selection };
+      // Trì hoãn mã hóa Yjs RelativePosition đến đúng lúc gửi để tránh tạo object ở tần số 120Hz
+      this.pendingCursorPayload = { tab, anchorIndex, headIndex, ytext };
       if (!this.cursorThrottleTimer) {
         this.cursorThrottleTimer = setTimeout(() => {
           this.cursorThrottleTimer = null;
@@ -592,12 +675,27 @@ export class PresenceManager {
           const pending = this.pendingCursorPayload;
           this.pendingCursorPayload = null;
           this.lastCursorEmitAt = Date.now();
-          this.writeLocalPatch({
-            tab: pending.tab,
-            cursor: pending.cursor,
-            selection: pending.selection,
-            lastActive: this.lastActive,
-          });
+          let encoded: { cursor: PresenceCursor; selection: PresenceSelection };
+          try {
+            encoded = this.encodeCursorPayload(
+              pending.anchorIndex,
+              pending.headIndex,
+              pending.ytext
+            );
+          } catch {
+            return;
+          }
+          this.currentCursor = encoded.cursor;
+          this.currentSelection = encoded.selection;
+          this.writeLocalPatch(
+            {
+              tab: pending.tab,
+              cursor: encoded.cursor,
+              selection: encoded.selection,
+              lastActive: this.lastActive,
+            },
+            true
+          );
         }, CURSOR_THROTTLE_MS - elapsed);
       }
     }
@@ -612,11 +710,14 @@ export class PresenceManager {
 
     if (now - this.lastTypingEmitAt >= 450) {
       this.lastTypingEmitAt = now;
-      this.writeLocalPatch({
-        tab,
-        typingUntil: this.typingUntil,
-        lastActive: this.lastActive,
-      });
+      this.writeLocalPatch(
+        {
+          tab,
+          typingUntil: this.typingUntil,
+          lastActive: this.lastActive,
+        },
+        true
+      );
     }
   }
 
@@ -627,7 +728,7 @@ export class PresenceManager {
     this.lastActive = now;
     if (wasIdle || now - this.lastActivityEmitAt >= ACTIVITY_THROTTLE_MS) {
       this.lastActivityEmitAt = now;
-      this.writeLocalPatch({ lastActive: now });
+      this.writeLocalPatch({ lastActive: now }, !wasIdle);
     }
   }
 
@@ -654,6 +755,10 @@ export class PresenceManager {
     if (this.noticeBatchTimer) {
       clearTimeout(this.noticeBatchTimer);
       this.noticeBatchTimer = null;
+    }
+
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }
 
     this.unsubConnected?.();

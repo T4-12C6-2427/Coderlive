@@ -41,7 +41,8 @@ export function subscribeCollabComments(
 
   const q = query(
     collection(db, 'collabProjects', projectId, 'comments'),
-    orderBy('createdAt', 'asc')
+    orderBy('createdAt', 'asc'),
+    limit(200)
   );
 
   return onSnapshot(

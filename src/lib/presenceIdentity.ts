@@ -103,13 +103,20 @@ export function getCollabRoleLabel(role: CollabRole): string {
   return 'Người xem';
 }
 
-export function formatPresenceActivity(user: Pick<PresenceUser, 'isIdle' | 'idleMinutes' | 'role' | 'tab' | 'isTyping'>): string {
+export function formatPresenceActivity(
+  user: Pick<PresenceUser, 'isIdle' | 'idleMinutes' | 'role' | 'tab' | 'isTyping' | 'activeFilePath'>
+): string {
   if (user.isIdle) {
     const mins = Math.max(2, user.idleMinutes);
     return `Vắng mặt ${mins} phút`;
   }
   if (user.role === 'viewer') {
     return 'Đang xem';
+  }
+  if (user.activeFilePath) {
+    return user.isTyping
+      ? `Đang gõ ở ${user.activeFilePath}...`
+      : `Đang sửa ${user.activeFilePath}`;
   }
   const tabLabel = user.tab.toUpperCase();
   return user.isTyping ? `Đang gõ ở tab ${tabLabel}...` : `Đang sửa tab ${tabLabel}`;

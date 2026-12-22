@@ -2326,11 +2326,19 @@ export const PersonalizationDrawer: React.FC<PersonalizationDrawerProps> = ({
                 {/* Tùy chọn tương tác & Tiết kiệm pin */}
                 <div className="p-3.5 bg-panel border border-default rounded-[var(--radius-sm)] space-y-3">
                   <Switch
-                    checked={settings.batterySaver ?? false}
-                    onChange={(checked) => updateSettings({ batterySaver: checked })}
-                    label="Tiết kiệm pin"
-                    description="Giảm một nửa số lượng hạt và giới hạn tốc độ khung hình ở 30 FPS"
+                    checked={settings.autoPerfDegrade ?? true}
+                    onChange={(checked) => updateSettings({ autoPerfDegrade: checked })}
+                    label="Tự động giảm hiệu ứng khi FPS thấp"
+                    description="Tự hạ độ mờ kính, mật độ hạt và tốc độ khung hình nền khi máy yếu hoặc FPS giảm"
                   />
+                  <div className="border-t border-subtle pt-3">
+                    <Switch
+                      checked={settings.batterySaver ?? false}
+                      onChange={(checked) => updateSettings({ batterySaver: checked })}
+                      label="Tiết kiệm pin"
+                      description="Giảm một nửa số lượng hạt và giới hạn tốc độ khung hình ở 30 FPS"
+                    />
+                  </div>
                   <div className="border-t border-subtle pt-3">
                     <Switch
                       checked={settings.mouseWind ?? true}

@@ -302,7 +302,11 @@ const presenceGutterField = StateField.define<RangeSet<GutterMarker>>({
   create() {
     return RangeSet.empty;
   },
-  update(_value, tr) {
+  update(prevValue, tr) {
+    const hasPresenceEffect = tr.effects.some((e) => e.is(updatePresenceStateEffect));
+    if (!tr.docChanged && !hasPresenceEffect) {
+      return prevValue;
+    }
     const input = tr.state.field(presenceInputField);
     const { remoteSessions, activeTab, ydoc, ytext, hideRemoteCursors } = input;
     if (hideRemoteCursors || !ydoc || !ytext || remoteSessions.length === 0) {
@@ -353,7 +357,11 @@ const commentGutterField = StateField.define<RangeSet<GutterMarker>>({
   create() {
     return RangeSet.empty;
   },
-  update(_value, tr) {
+  update(prevValue, tr) {
+    const hasPresenceEffect = tr.effects.some((e) => e.is(updatePresenceStateEffect));
+    if (!tr.docChanged && !hasPresenceEffect) {
+      return prevValue;
+    }
     const input = tr.state.field(presenceInputField);
     const { lineComments, activeTab, ydoc, ytext } = input;
     if (!lineComments || lineComments.length === 0) {
@@ -405,6 +413,7 @@ function createRemoteCursorsPlugin(
       public decorations: DecorationSet = Decoration.none;
       private labelActivityMap = new Map<string, { cursorSig: string; activeUntil: number }>();
       private labelFadeTimer: ReturnType<typeof setTimeout> | null = null;
+      private scheduledFadeAt = Infinity;
       private renderThrottleTimer: ReturnType<typeof setTimeout> | null = null;
       private lastRenderAt = 0;
       private view: EditorView;
@@ -597,14 +606,26 @@ function createRemoteCursorsPlugin(
           clearTimeout(this.labelFadeTimer);
           this.labelFadeTimer = null;
         }
+        this.scheduledFadeAt = Infinity;
       }
 
       private scheduleFadeTick(soonestFadeAt: number): void {
+        if (soonestFadeAt === Infinity) {
+          this.clearFadeTimer();
+          return;
+        }
+        if (
+          this.labelFadeTimer &&
+          Math.abs(soonestFadeAt - this.scheduledFadeAt) < 100
+        ) {
+          return;
+        }
         this.clearFadeTimer();
-        if (soonestFadeAt === Infinity) return;
+        this.scheduledFadeAt = soonestFadeAt;
         const delay = Math.max(60, soonestFadeAt - Date.now() + 30);
         this.labelFadeTimer = setTimeout(() => {
           this.labelFadeTimer = null;
+          this.scheduledFadeAt = Infinity;
           try {
             this.view.dispatch({
               annotations: [presenceLabelTickAnnotation.of(Date.now())],

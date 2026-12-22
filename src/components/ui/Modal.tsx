@@ -120,7 +120,7 @@ export const Modal: React.FC<ModalProps> = ({
       aria-modal="true"
       aria-labelledby={title ? titleId : undefined}
       aria-describedby={description ? descId : undefined}
-      className={`fixed inset-0 z-[60] flex ${backdropLayoutClass} bg-overlay backdrop-blur-sm animate-in fade-in duration-150`}
+      className={`fixed inset-0 z-[60] flex ${backdropLayoutClass} bg-overlay modal-backdrop-blur animate-in fade-in duration-150`}
       onClick={onClose}
     >
       <div

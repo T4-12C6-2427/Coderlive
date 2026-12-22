@@ -24,7 +24,10 @@ import { useIsMobile, useIsTouch } from '../hooks/useViewport';
 import { getHiddenLanguages } from '../lib/editorWorkspaceUtils';
 import { getFileLanguageFromName, getNodePath } from '../lib/vfsUtils';
 import { getYTextNameForVfsFile } from '../lib/collabYjsHelpers';
-import { getRelativePathCompletions } from '../lib/vfsDiagnostics';
+import {
+  computeRelativePathSuggestions,
+  detectPathContext,
+} from '../lib/cmPathAutocomplete';
 import { vfsNodesToProjectFiles } from '../lib/projectFileRules';
 import { FileBinaryViewer } from './FileBinaryViewer';
 import { FileExplorer, ImportedVfsFileItem } from './FileExplorer';
@@ -445,7 +448,7 @@ interface EditorPaneProps {
   isExportingZip?: boolean;
 }
 
-export const EditorPane: React.FC<EditorPaneProps> = ({
+const EditorPaneInner: React.FC<EditorPaneProps> = ({
   activeTab,
   onTabChange,
   htmlCode,
@@ -700,8 +703,6 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       '.cm-scroller': {
         fontFamily: settings.editorFontFamily || 'var(--font-mono)',
         lineHeight: 'var(--code-line-height)',
-        backdropFilter: 'var(--panel-backdrop-filter, blur(16px))',
-        WebkitBackdropFilter: 'var(--panel-backdrop-filter, blur(16px))',
       },
       '.cm-cursor, &.cm-focused .cm-cursor': {
         borderLeftColor: 'var(--accent)',
@@ -780,23 +781,26 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         autocomplete: (context: any) => {
           const currentPath = activeVfsPathRef.current;
           const files = allVfsFilesRef.current;
-          if (!currentPath || files.length === 0) return null;
+          if (!currentPath || files.length < 2) return null;
           const line = context.state.doc.lineAt(context.pos);
           const before = line.text.slice(0, context.pos - line.from);
-          const m = before.match(
-            /(?:href|src|poster)\s*=\s*["']([^"']*)$|url\(\s*["']?([^"')]*)$|@import\s+["']([^"']*)$|\b(?:import|export)\s+(?:[^'"]*from\s+)?["']([^"']*)$|\bfetch\(\s*["']([^"']*)$/i
-          );
-          if (!m) return null;
-          const prefix = m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5] ?? '';
-          const from = context.pos - prefix.length;
-          const items = getRelativePathCompletions(files, currentPath, prefix);
-          if (items.length === 0) return null;
+          const detected = detectPathContext(before, context.pos);
+          if (!detected) return null;
+          const suggestions = computeRelativePathSuggestions({
+            fromFilePath: currentPath,
+            allFilePaths: files.map((f) => f.path),
+            kind: detected.kind,
+            typedPrefix: detected.typedPrefix,
+          });
+          if (suggestions.length === 0) return null;
           return {
-            from,
-            validFor: /^[^"'\s)]*$/,
-            options: items.map((rel) => ({
-              label: rel,
-              type: 'file',
+            from: detected.from,
+            validFor: /^[^"'?#)]*$/,
+            options: suggestions.map((s) => ({
+              label: s.label,
+              type: 'text',
+              detail: s.detail,
+              boost: s.boost,
             })),
           };
         },
@@ -1891,7 +1895,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
         </div>
 
         {/* Tab Actions & Stats */}
-        <div className="flex items-center touch-gap gap-2 flex-shrink-0">
+        <div className="editor-tab-actions-mobile-collapse flex items-center touch-gap gap-2 flex-shrink-0">
           {isCollabMode && onAddLineComment && (
             <button
               type="button"
@@ -2047,6 +2051,8 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
                 onOpenZipImport={onVfsOpenZipImport}
                 getReferenceCount={getVfsReferenceCount}
                 issueCountsByFileId={issueCountsByFileId}
+                isCollabMode={isCollabMode}
+                currentUserId={currentUserId}
                 onNoticeToast={onNoticeToast}
                 onCollapse={onToggleExplorer}
                 isExportingZip={isExportingZip}
@@ -2190,7 +2196,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
       {/* Touch / Mobile Quick-Coding Accessory Bar (keeps on-screen keyboard open) */}
       {(isTouch || isMobile) && !isReadOnly && (
         <div
-          className="h-11 px-2 border-t border-subtle bg-panel flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-shrink-0"
+          className="h-12 px-2 pb-safe border-t border-subtle bg-panel flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-shrink-0"
           role="toolbar"
           aria-label="Thanh ký tự lập trình nhanh"
         >
@@ -2199,7 +2205,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             onPointerDown={(e) => e.preventDefault()}
             onClick={handleEditorUndo}
             aria-label="Hoàn tác"
-            className="min-w-[40px] h-9 px-2 rounded-[var(--radius-sm)] bg-elevated border border-default text-secondary active:bg-accent-soft active:text-accent flex items-center justify-center flex-shrink-0 cursor-pointer"
+            className="min-w-[44px] h-10 px-2 rounded-[var(--radius-sm)] bg-elevated border border-default text-secondary active:bg-accent-soft active:text-accent active:scale-[0.96] flex items-center justify-center flex-shrink-0 cursor-pointer"
           >
             <Undo2 className="w-4 h-4" strokeWidth={1.75} />
           </button>
@@ -2208,7 +2214,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             onPointerDown={(e) => e.preventDefault()}
             onClick={handleEditorRedo}
             aria-label="Làm lại"
-            className="min-w-[40px] h-9 px-2 rounded-[var(--radius-sm)] bg-elevated border border-default text-secondary active:bg-accent-soft active:text-accent flex items-center justify-center flex-shrink-0 cursor-pointer"
+            className="min-w-[44px] h-10 px-2 rounded-[var(--radius-sm)] bg-elevated border border-default text-secondary active:bg-accent-soft active:text-accent active:scale-[0.96] flex items-center justify-center flex-shrink-0 cursor-pointer"
           >
             <Redo2 className="w-4 h-4" strokeWidth={1.75} />
           </button>
@@ -2220,7 +2226,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
             onPointerDown={(e) => e.preventDefault()}
             onClick={() => handleQuickInsert('  ', 0)}
             aria-label="Thụt lề 2 dấu cách"
-            className="h-9 px-2.5 rounded-[var(--radius-sm)] bg-elevated border border-default text-primary font-mono text-xs font-semibold active:bg-accent-soft active:text-accent flex items-center justify-center flex-shrink-0 cursor-pointer"
+            className="min-w-[44px] h-10 px-2.5 rounded-[var(--radius-sm)] bg-elevated border border-default text-primary font-mono text-xs font-semibold active:bg-accent-soft active:text-accent active:scale-[0.96] flex items-center justify-center flex-shrink-0 cursor-pointer"
           >
             Tab
           </button>
@@ -2232,7 +2238,7 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
               onPointerDown={(e) => e.preventDefault()}
               onClick={() => handleQuickInsert(sym.insert, sym.back)}
               aria-label={sym.aria}
-              className="min-w-[38px] h-9 px-2.5 rounded-[var(--radius-sm)] bg-elevated border border-default text-accent font-mono text-sm font-bold active:bg-accent active:text-accent-on flex items-center justify-center flex-shrink-0 cursor-pointer"
+              className="min-w-[44px] h-10 px-2.5 rounded-[var(--radius-sm)] bg-elevated border border-default text-accent font-mono text-sm font-bold active:bg-accent active:text-accent-on active:scale-[0.96] flex items-center justify-center flex-shrink-0 cursor-pointer"
             >
               {sym.label}
             </button>
@@ -2293,4 +2299,6 @@ export const EditorPane: React.FC<EditorPaneProps> = ({
     </div>
   );
 };
+
+export const EditorPane = React.memo(EditorPaneInner);
 

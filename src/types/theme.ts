@@ -175,6 +175,7 @@ export interface ThemeSettings {
   activeEffects?: EffectId[]; // Up to 3 combined effects
   effectConfigs?: Partial<Record<EffectId, Partial<EffectConfig>>>;
   batterySaver?: boolean;
+  autoPerfDegrade?: boolean;
   mouseWind?: boolean;
   clickBurst?: boolean;
 

@@ -283,7 +283,7 @@ export const PeoplePanel: React.FC<PeoplePanelProps> = ({
                           onChange={(e) =>
                             handleRoleUpdate(user.uid, e.target.value as CollabInviteRole)
                           }
-                          className="touch-target-h h-8 sm:h-6 px-2 sm:px-1.5 text-[11px] bg-elevated border border-default rounded-[var(--radius-xs)] text-primary outline-none focus:border-[var(--accent-base)] cursor-pointer disabled:opacity-50"
+                          className="touch-target-h min-h-[40px] sm:min-h-0 h-10 sm:h-6 px-2 sm:px-1.5 text-base sm:text-[11px] bg-elevated border border-default rounded-[var(--radius-xs)] text-primary outline-none focus:border-[var(--accent-base)] cursor-pointer disabled:opacity-50"
                         >
                           <option value="editor">Biên tập viên</option>
                           <option value="viewer">Người xem</option>
@@ -396,7 +396,7 @@ export const PeoplePanel: React.FC<PeoplePanelProps> = ({
                           onChange={(e) =>
                             handleRoleUpdate(member.uid, e.target.value as CollabInviteRole)
                           }
-                          className="touch-target-h h-8 sm:h-6 px-2 sm:px-1.5 text-[11px] bg-elevated border border-default rounded-[var(--radius-xs)] text-primary outline-none focus:border-[var(--accent-base)] cursor-pointer disabled:opacity-50"
+                          className="touch-target-h min-h-[40px] sm:min-h-0 h-10 sm:h-6 px-2 sm:px-1.5 text-base sm:text-[11px] bg-elevated border border-default rounded-[var(--radius-xs)] text-primary outline-none focus:border-[var(--accent-base)] cursor-pointer disabled:opacity-50"
                         >
                           <option value="editor">Biên tập viên</option>
                           <option value="viewer">Người xem</option>

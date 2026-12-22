@@ -113,7 +113,7 @@ function formatLocationLabel(
   return parts.length > 0 ? parts.join(', ') : null;
 }
 
-export const PreviewPane: React.FC<PreviewPaneProps> = ({
+const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
   compiledSrcDoc,
   sourceMap,
   channelToken,
@@ -191,6 +191,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
 
   const lastManualResetSigRef = useRef<string>(`${reloadKey}:${refreshTrigger}`);
   const lastLoadedTokenRef = useRef<string>(channelToken);
+  const slotTokensRef = useRef<[string, string]>([channelToken, '']);
   const pendingTargetRef = useRef<{ slot: 0 | 1; token: string } | null>(null);
   const pendingSwapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -229,6 +230,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
       }
       pendingTargetRef.current = null;
       lastLoadedTokenRef.current = channelToken;
+      slotTokensRef.current = [channelToken, ''];
       setActiveSlot(0);
       setSlotDocs([compiledSrcDoc, '']);
       setSlotNonces([domNonce ?? null, null]);
@@ -253,6 +255,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
       pendingSwapTimerRef.current = null;
     }
 
+    slotTokensRef.current[standbySlot] = channelToken;
     pendingTargetRef.current = { slot: standbySlot, token: channelToken };
     setSlotDocs((prev) =>
       standbySlot === 0 ? [compiledSrcDoc, prev[1]] : [prev[0], compiledSrcDoc]
@@ -373,7 +376,8 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     const handleMessage = (event: MessageEvent) => {
       const w0 = iframeRef0.current?.contentWindow;
       const w1 = iframeRef1.current?.contentWindow;
-      if (!event.source || (event.source !== w0 && event.source !== w1)) return;
+      const sourceSlot: 0 | 1 | -1 = event.source === w0 ? 0 : event.source === w1 ? 1 : -1;
+      if (!event.source || sourceSlot === -1) return;
 
       // Iframe sandboxed không có allow-same-origin luôn có origin là chuỗi 'null'
       if (event.origin !== 'null' && event.origin !== window.location.origin) return;
@@ -381,9 +385,11 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
       const data = event.data;
       if (!data || typeof data !== 'object') return;
       if (data.source !== 'coderlive-preview') return;
-      if (data.token !== channelTokenRef.current) return;
+      const expectedToken = slotTokensRef.current[sourceSlot] || channelTokenRef.current;
+      if (data.token !== expectedToken) return;
 
       if (data.sourceType === 'navigate') {
+        if (sourceSlot !== activeSlotRef.current) return;
         const href = typeof data.resourceUrl === 'string' ? data.resourceUrl : String(data.message || '');
         const fromPath = typeof data.url === 'string' ? data.url : '';
         if (href && onNavigateRelativeLinkRef.current) {
@@ -667,7 +673,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     >
       {/* Toast Notification on Reload */}
       {showReloadToast && !isPreviewBodyHidden && (
-        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full bg-elevated text-primary border border-default shadow-elevated text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-top-2 duration-150 backdrop-blur-xs pointer-events-none">
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full bg-elevated text-primary border border-default shadow-elevated text-xs font-semibold flex items-center gap-2 animate-in fade-in slide-in-from-top-2 duration-150 pointer-events-none">
           <CheckCircle2 className="w-3.5 h-3.5 text-success" />
           <span>Đã làm mới khung xem trước</span>
         </div>
@@ -687,25 +693,29 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         }`}
       >
         <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-          <div className="flex items-center gap-1.5 font-bold min-w-0">
+          <div className="flex items-center gap-1.5 font-bold min-w-0 flex-shrink-0">
             <Eye className="w-4 h-4 text-accent flex-shrink-0" />
-            <span className="text-xs sm:text-sm tracking-tight text-primary font-semibold truncate">
+            <span
+              className={`text-xs sm:text-sm tracking-tight text-primary font-semibold truncate ${
+                htmlPages && htmlPages.length > 0 ? 'hidden sm:inline' : ''
+              }`}
+            >
               Khung xem trước
             </span>
           </div>
 
           {htmlPages && htmlPages.length > 0 ? (
-            <div className="flex items-center gap-1 min-w-0">
+            <div className="flex items-center gap-1 min-w-0 flex-1 sm:flex-initial">
               {onNavigateBack && (
                 <button
                   type="button"
                   disabled={!canNavigateBack}
                   onClick={onNavigateBack}
-                  title="Quay lại trang HTML trước đó"
+                  title={isTouch ? undefined : 'Quay lại trang HTML trước đó'}
                   aria-label="Quay lại trang trước"
-                  className="p-1 rounded-[var(--radius-xs)] border border-default bg-panel text-secondary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex-shrink-0"
+                  className="touch-target p-1.5 sm:p-1 flex items-center justify-center rounded-[var(--radius-xs)] border border-default bg-panel text-secondary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex-shrink-0"
                 >
-                  <ArrowLeft className="w-3 h-3" strokeWidth={1.75} />
+                  <ArrowLeft className="w-3.5 h-3.5 sm:w-3 sm:h-3" strokeWidth={1.75} />
                 </button>
               )}
               {onNavigateForward && (
@@ -713,23 +723,23 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                   type="button"
                   disabled={!canNavigateForward}
                   onClick={onNavigateForward}
-                  title="Đi tới trang HTML kế tiếp"
+                  title={isTouch ? undefined : 'Đi tới trang HTML kế tiếp'}
                   aria-label="Đi tới trang sau"
-                  className="p-1 rounded-[var(--radius-xs)] border border-default bg-panel text-secondary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex-shrink-0"
+                  className="touch-target p-1.5 sm:p-1 flex items-center justify-center rounded-[var(--radius-xs)] border border-default bg-panel text-secondary hover:text-primary disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex-shrink-0"
                 >
-                  <ArrowRight className="w-3 h-3" strokeWidth={1.75} />
+                  <ArrowRight className="w-3.5 h-3.5 sm:w-3 sm:h-3" strokeWidth={1.75} />
                 </button>
               )}
               <div
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel min-w-0 max-w-[190px]"
+                className="flex items-center gap-1 px-2 sm:px-1.5 min-h-[36px] sm:min-h-0 sm:py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel min-w-0 flex-1 sm:flex-initial sm:max-w-[190px]"
                 title={activeHtmlPath ? `/${activeHtmlPath}` : 'Chọn trang HTML'}
               >
-                <FileCode2 className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
+                <FileCode2 className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
                 <select
                   value={activeHtmlPageId || ''}
                   onChange={(e) => onSelectHtmlPage?.(e.target.value)}
                   aria-label="Chọn trang HTML đang xem trước"
-                  className="bg-transparent text-[11px] font-mono text-primary outline-none cursor-pointer min-w-0 truncate"
+                  className="bg-transparent text-base sm:text-[11px] font-mono text-primary outline-none cursor-pointer min-w-0 w-full truncate"
                 >
                   {htmlPages.map((pg) => (
                     <option key={pg.id} value={pg.id} className="bg-elevated text-primary">
@@ -899,7 +909,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
         }`}
       >
         <div
-          className="transition-all duration-300 overflow-hidden relative flex flex-col bg-white"
+          className="transition-[width,height] duration-200 overflow-hidden relative flex flex-col bg-white"
           style={getDeviceContainerStyle()}
         >
           {device === 'mobile' && (
@@ -910,7 +920,7 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
           )}
 
           {device !== 'desktop' && (
-            <div className="absolute bottom-2 right-2 z-20 text-[10px] font-mono px-2 py-0.5 rounded-[var(--radius-xs)] bg-elevated/90 text-primary border border-default backdrop-blur-xs pointer-events-none">
+            <div className="absolute bottom-2 right-2 z-20 text-[10px] font-mono px-2 py-0.5 rounded-[var(--radius-xs)] bg-elevated/95 text-primary border border-default pointer-events-none">
               {device === 'mobile' ? '375 × 667 px' : '768 px'}
             </div>
           )}
@@ -933,10 +943,11 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
               aria-hidden={activeSlot !== 0}
               tabIndex={activeSlot === 0 ? undefined : -1}
               sandbox="allow-scripts allow-modals"
+              style={{ contain: 'layout style paint' }}
               className={`w-full h-full border-0 bg-white ${
                 activeSlot === 0
-                  ? 'relative z-[1] opacity-100 pointer-events-auto'
-                  : 'absolute inset-0 z-0 opacity-0 pointer-events-none'
+                  ? 'relative z-[1] opacity-100 visible pointer-events-auto'
+                  : 'absolute inset-0 z-0 opacity-0 invisible pointer-events-none'
               }`}
             />
             {slotDocs[1] !== '' && (
@@ -949,10 +960,11 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
                 aria-hidden={activeSlot !== 1}
                 tabIndex={activeSlot === 1 ? undefined : -1}
                 sandbox="allow-scripts allow-modals"
+                style={{ contain: 'layout style paint' }}
                 className={`w-full h-full border-0 bg-white ${
                   activeSlot === 1
-                    ? 'relative z-[1] opacity-100 pointer-events-auto'
-                    : 'absolute inset-0 z-0 opacity-0 pointer-events-none'
+                    ? 'relative z-[1] opacity-100 visible pointer-events-auto'
+                    : 'absolute inset-0 z-0 opacity-0 invisible pointer-events-none'
                 }`}
               />
             )}
@@ -1507,3 +1519,5 @@ export const PreviewPane: React.FC<PreviewPaneProps> = ({
     </div>
   );
 };
+
+export const PreviewPane = React.memo(PreviewPaneInner);

@@ -395,7 +395,13 @@ export function isExternalOrSpecialUrl(rawRef: string): boolean {
 }
 
 export function resolveRelativeVfsPath(fromFilePath: string, rawRef: string): string | null {
-  const { cleanRef } = stripQueryAndHash(rawRef);
+  const { cleanRef: rawClean } = stripQueryAndHash(rawRef);
+  let cleanRef = rawClean;
+  try {
+    cleanRef = decodeURIComponent(rawClean);
+  } catch {
+    cleanRef = rawClean;
+  }
   if (!cleanRef || isExternalOrSpecialUrl(cleanRef)) return null;
 
   if (cleanRef.startsWith('/')) {
@@ -1041,7 +1047,12 @@ export function sanitizeVfsWorkspace(raw: unknown): VfsWorkspaceState | null {
       name: String(node.name),
       type: node.type,
       parentId: node.parentId ? String(node.parentId) : null,
+      ...(node.type === 'file' && node.kind ? { kind: node.kind } : {}),
+      ...(node.type === 'file' && typeof node.mime === 'string' ? { mime: node.mime } : {}),
       content: node.type === 'file' ? String(node.content ?? '') : undefined,
+      ...(node.type === 'file' && typeof node.data === 'string' ? { data: node.data } : {}),
+      ...(node.type === 'file' && typeof node.size === 'number' ? { size: node.size } : {}),
+      ...(node.type === 'file' && typeof node.assetId === 'string' ? { assetId: node.assetId } : {}),
       createdAt: typeof node.createdAt === 'number' ? node.createdAt : Date.now(),
       updatedAt: typeof node.updatedAt === 'number' ? node.updatedAt : Date.now(),
     };
@@ -1093,6 +1104,8 @@ export function sanitizeVfsWorkspace(raw: unknown): VfsWorkspaceState | null {
     expandedFolderIds,
     activePreviewHtmlId,
     isExplorerOpen: typeof obj.isExplorerOpen === 'boolean' ? obj.isExplorerOpen : true,
+    ...(typeof obj.entry === 'string' ? { entry: obj.entry } : {}),
+    ...(typeof obj.autoLink === 'boolean' ? { autoLink: obj.autoLink } : {}),
   };
 }
 

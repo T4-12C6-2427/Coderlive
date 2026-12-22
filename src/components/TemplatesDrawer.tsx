@@ -63,6 +63,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
   const [selectedDifficulty, setSelectedDifficulty] = useState<DifficultyFilter>('Tất cả');
   const [onlyHtml, setOnlyHtml] = useState(false);
   const [onlyHasJs, setOnlyHasJs] = useState(false);
+  const [onlyMultiFile, setOnlyMultiFile] = useState(false);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [sortMode, setSortMode] = useState<SortMode>('newest');
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_RENDER_BATCH);
@@ -101,6 +102,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
       if (selectedDifficulty !== 'Tất cả' && tmpl.difficulty !== selectedDifficulty) return false;
       if (onlyHtml && !isTemplateHtmlOnly(tmpl)) return false;
       if (onlyHasJs && !hasTemplateJs(tmpl)) return false;
+      if (onlyMultiFile && !(tmpl.files && tmpl.files.length > 0)) return false;
       if (onlyFavorites && !favoriteSet.has(tmpl.id)) return false;
       if (
         searchQuery.trim() &&
@@ -135,6 +137,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
     selectedDifficulty,
     onlyHtml,
     onlyHasJs,
+    onlyMultiFile,
     onlyFavorites,
     favoriteSet,
     searchQuery,
@@ -149,6 +152,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
     selectedDifficulty,
     onlyHtml,
     onlyHasJs,
+    onlyMultiFile,
     onlyFavorites,
     searchQuery,
     sortMode,
@@ -182,6 +186,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
     selectedDifficulty !== 'Tất cả' ||
     onlyHtml ||
     onlyHasJs ||
+    onlyMultiFile ||
     onlyFavorites;
 
   const resetFilters = () => {
@@ -190,6 +195,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
     setSelectedDifficulty('Tất cả');
     setOnlyHtml(false);
     setOnlyHasJs(false);
+    setOnlyMultiFile(false);
     setOnlyFavorites(false);
   };
 
@@ -360,6 +366,19 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
 
             <button
               type="button"
+              aria-pressed={onlyMultiFile}
+              onClick={() => setOnlyMultiFile((prev) => !prev)}
+              className={`min-h-[44px] md:min-h-[30px] px-2.5 py-1 rounded-[var(--radius-sm)] text-xs font-medium border transition-colors cursor-pointer ${
+                onlyMultiFile
+                  ? 'bg-accent-soft text-accent border-[var(--accent-base)]/40'
+                  : 'bg-panel text-secondary hover:text-primary border-default'
+              }`}
+            >
+              Nhiều trang
+            </button>
+
+            <button
+              type="button"
               aria-pressed={onlyFavorites}
               onClick={() => setOnlyFavorites((prev) => !prev)}
               className={`min-h-[44px] md:min-h-[30px] px-2.5 py-1 rounded-[var(--radius-sm)] text-xs font-medium border inline-flex items-center gap-1 transition-colors cursor-pointer ${
@@ -461,7 +480,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
                 return (
                   <article
                     key={tmpl.id}
-                    className={`relative group rounded-[var(--radius-md)] border bg-elevated transition-all flex flex-col overflow-hidden ${
+                    className={`relative group rounded-[var(--radius-md)] border bg-elevated transition-[border-color,box-shadow] flex flex-col overflow-hidden ${
                       isActive
                         ? 'border-[var(--accent-base)] ring-1 ring-[var(--accent-base)]/30 shadow-[var(--shadow-subtle)]'
                         : 'border-default hover:border-strong hover:shadow-[var(--shadow-subtle)]'

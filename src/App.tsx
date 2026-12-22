@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
   Play,
   CheckCircle2,
@@ -25,15 +25,30 @@ import { DownloadModal } from './components/DownloadModal';
 import { GuestPromptModal } from './components/GuestPromptModal';
 import { ShareModal } from './components/ShareModal';
 import { ProjectModal, ProjectFormData } from './components/ProjectModal';
-import { LearnPage } from './components/learn/LearnPage';
 import { ActivityBar } from './components/ActivityBar';
 import { CommandPalette } from './components/CommandPalette';
-import { TemplatesDrawer } from './components/TemplatesDrawer';
-import { TemplatePreviewModal } from './components/TemplatePreviewModal';
 import { TemplateApplyConflictModal } from './components/TemplateApplyConflictModal';
-import { PersonalizationDrawer } from './components/PersonalizationDrawer';
 import { FpsMeter } from './components/FpsMeter';
-import { CloudDiagnosticModal } from './components/CloudDiagnosticModal';
+import type { ReplayPresentationContext } from './components/replay/ReplayPlayerModal';
+
+const LearnPage = lazy(() =>
+  import('./components/learn/LearnPage').then((m) => ({ default: m.LearnPage }))
+);
+const TemplatesDrawer = lazy(() =>
+  import('./components/TemplatesDrawer').then((m) => ({ default: m.TemplatesDrawer }))
+);
+const TemplatePreviewModal = lazy(() =>
+  import('./components/TemplatePreviewModal').then((m) => ({ default: m.TemplatePreviewModal }))
+);
+const PersonalizationDrawer = lazy(() =>
+  import('./components/PersonalizationDrawer').then((m) => ({ default: m.PersonalizationDrawer }))
+);
+const CloudDiagnosticModal = lazy(() =>
+  import('./components/CloudDiagnosticModal').then((m) => ({ default: m.CloudDiagnosticModal }))
+);
+const ReplayPlayerModal = lazy(() =>
+  import('./components/replay/ReplayPlayerModal').then((m) => ({ default: m.ReplayPlayerModal }))
+);
 import { InviteMemberModal } from './components/collab/InviteMemberModal';
 import { MemberManagementModal } from './components/collab/MemberManagementModal';
 import { JoinByCodeModal, PendingJoinWaitState } from './components/collab/JoinByCodeModal';
@@ -43,6 +58,7 @@ import { BackgroundLayer } from './components/background/BackgroundLayer';
 import { useTheme } from './contexts/ThemeContext';
 import { Toast } from './components/ui/Feedback';
 import { useVisualViewport } from './hooks/useViewport';
+import { useGlobalKeyboardShortcuts } from './hooks/useGlobalKeyboardShortcuts';
 import { useTimelineRecorder } from './hooks/useTimelineRecorder';
 import { deleteTimeline, loadTimeline } from './lib/replay/timelineStorage';
 import {
@@ -50,10 +66,6 @@ import {
   loadCollabProjectReplayTimeline,
 } from './lib/replay/collabReplayLoader';
 import { Timeline } from './lib/replay/timelineEngine';
-import {
-  ReplayPlayerModal,
-  ReplayPresentationContext,
-} from './components/replay/ReplayPlayerModal';
 import {
   clearPresentationPreference,
   hasForeignAuthorsInTimeline,
@@ -242,7 +254,7 @@ import {
   toggleFavoriteTemplateId,
   recordRecentTemplateId,
 } from './services/templatePrefsService';
-import { scheduleDevTemplateAuditOnce } from './lib/devTemplateAudit';
+import { setFullOverlayPaused } from './lib/adaptivePerformance';
 
 const STORAGE_KEYS = {
   TABS_CODE: 'coderlive_code_tabs_v2',
@@ -970,90 +982,7 @@ export default function App() {
     });
   }, []);
 
-  // Global Keyboard shortcuts: Ctrl/Cmd+K (Command Palette), Ctrl+B (Toggle File Explorer), Ctrl+Alt+N (New Project), Ctrl+Alt+E/P (Expand panes), Esc (Collapse pane)
-  useEffect(() => {
-    const handleGlobalKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setIsCommandPaletteOpen((prev) => !prev);
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'p' && !isLearningOpen) {
-        if (isVfsMode) {
-          e.preventDefault();
-          setIsQuickOpenOpen((prev) => !prev);
-          return;
-        }
-      }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.shiftKey && e.key.toLowerCase() === 'f' && !isLearningOpen) {
-        if (isVfsMode) {
-          e.preventDefault();
-          setIsGlobalSearchOpen((prev) => !prev);
-          return;
-        }
-      }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b' && !isLearningOpen) {
-        if (isVfsMode) {
-          e.preventDefault();
-          if (isCollabMode) {
-            commitCollabVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
-          } else {
-            commitVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
-          }
-          return;
-        }
-      }
-      if ((e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey) {
-        const k = e.key.toLowerCase();
-        if (k === 'n') {
-          e.preventDefault();
-          handleOpenNewProjectModal();
-          return;
-        }
-        if (k === 'e' && !isLearningOpen) {
-          e.preventDefault();
-          handleToggleExpandCode();
-          return;
-        }
-        if (k === 'p' && !isLearningOpen) {
-          e.preventDefault();
-          handleToggleExpandPreview();
-          return;
-        }
-      }
-      if (
-        e.key === 'Escape' &&
-        !e.defaultPrevented &&
-        expandedPaneRef.current !== null &&
-        !isLearningOpen &&
-        !isCommandPaletteOpen &&
-        !isProjectsPanelOpen &&
-        !isTemplatesDrawerOpen &&
-        !isPersonalizeOpen &&
-        !document.querySelector('[role="dialog"]') &&
-        !document.querySelector('[role="menu"]') &&
-        !document.querySelector('.cm-search')
-      ) {
-        e.preventDefault();
-        setExpandedPane(null);
-        setEditorFocusNonce((n) => n + 1);
-      }
-    };
-
-    window.addEventListener('keydown', handleGlobalKeyDown);
-    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-  }, [
-    handleOpenNewProjectModal,
-    handleToggleExpandCode,
-    handleToggleExpandPreview,
-    isLearningOpen,
-    isVfsMode,
-    isCollabMode,
-    isCommandPaletteOpen,
-    isProjectsPanelOpen,
-    isTemplatesDrawerOpen,
-    isPersonalizeOpen,
-  ]);
+  // (Global keyboard shortcuts are consolidated into useGlobalKeyboardShortcuts below)
 
   // Track previous user to detect guest-to-login transitions
   const prevUserRef = useRef<string | null>(null);
@@ -1113,12 +1042,9 @@ export default function App() {
     return { html: htmlCode, css: cssCode, js: jsCode };
   }, [isCollabMode, isVfsMode, htmlCode, cssCode, jsCode]);
 
-  // Test Firebase connection on boot & run dev-time template audit
+  // Test Firebase connection on boot (avoid spawning 39 hidden template iframes automatically)
   useEffect(() => {
     testConnection();
-    if (import.meta.env.DEV) {
-      scheduleDevTemplateAuditOnce();
-    }
   }, []);
 
   // Load & sync template preferences (favorites + recent 4)
@@ -1543,6 +1469,7 @@ export default function App() {
 
     let isCancelled = false;
     let hasAppliedInitialSnapshotPreview = false;
+    let flashPruneTimer: ReturnType<typeof setTimeout> | null = null;
     setCollabDocReady(false);
     setCollabSyncState('connecting');
     commitCollabVfsWorkspace((prev) =>
@@ -1584,10 +1511,10 @@ export default function App() {
       onSnapshotReady: () => {
         if (isCancelled) return;
         setCollabDocReady(true);
-        const snapVfs = provider.getVfsNodesSnapshot();
-        const nextVfs = syncCollabVfs(snapVfs.nodes, snapVfs.isInitialized, true);
         if (!hasAppliedInitialSnapshotPreview) {
           hasAppliedInitialSnapshotPreview = true;
+          const snapVfs = provider.getVfsNodesSnapshot();
+          const nextVfs = syncCollabVfs(snapVfs.nodes, snapVfs.isInitialized, true);
           scheduleVfsPreviewAndChecksRef.current(nextVfs, true);
         }
       },
@@ -1627,7 +1554,11 @@ export default function App() {
         });
         if (flashes.length === 0) return;
         collabPresenceStore.pushInsertFlashes(flashes);
-        setTimeout(() => {
+        if (flashPruneTimer) {
+          clearTimeout(flashPruneTimer);
+        }
+        flashPruneTimer = setTimeout(() => {
+          flashPruneTimer = null;
           collabPresenceStore.pruneExpiredFlashes();
         }, 1250);
       },
@@ -1653,6 +1584,10 @@ export default function App() {
 
     return () => {
       isCancelled = true;
+      if (flashPruneTimer) {
+        clearTimeout(flashPruneTimer);
+        flashPruneTimer = null;
+      }
       setCollabProviderInstance(null);
       setCollabDocReady(false);
       void provider.destroy();
@@ -1707,12 +1642,39 @@ export default function App() {
     };
   }, []);
 
-  // Ensure RTDB presenceMeta exists when owner opens existing collab projects
+  // Ensure RTDB presenceMeta exists and only overwrite when permission/invite fields actually change
+  const collabPresenceMetaSig = useMemo(() => {
+    if (!activeCollabProject?.id) return '';
+    const memberSig = Object.entries(activeCollabProject.members || {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([uid, role]) => `${uid}:${role}`)
+      .join(',');
+    return [
+      activeCollabProject.id,
+      activeCollabProject.ownerId,
+      activeCollabProject.inviteEnabled ? '1' : '0',
+      activeCollabProject.inviteToken || '',
+      activeCollabProject.inviteRole === 'viewer' ? 'viewer' : 'editor',
+      memberSig,
+    ].join('|');
+  }, [
+    activeCollabProject?.id,
+    activeCollabProject?.ownerId,
+    activeCollabProject?.inviteEnabled,
+    activeCollabProject?.inviteToken,
+    activeCollabProject?.inviteRole,
+    activeCollabProject?.members,
+  ]);
+
+  const activeCollabProjectRef = useRef<CollabProject | null>(activeCollabProject);
+  activeCollabProjectRef.current = activeCollabProject;
+
   useEffect(() => {
-    if (isCollabOwner && activeCollabProject && rtdb) {
-      syncCollabPresenceMeta(activeCollabProject).catch(() => {});
+    const project = activeCollabProjectRef.current;
+    if (isCollabOwner && project && collabPresenceMetaSig && rtdb) {
+      syncCollabPresenceMeta(project).catch(() => {});
     }
-  }, [isCollabOwner, activeCollabProject]);
+  }, [isCollabOwner, collabPresenceMetaSig]);
 
   // Mount & lifecycle for Stage 3 PresenceManager (RTDB path: presence/{projectId}/{sessionId})
   useEffect(() => {
@@ -1855,6 +1817,17 @@ export default function App() {
   useEffect(() => {
     presenceManagerRef.current?.updateTab(activeTab);
   }, [activeTab]);
+
+  useEffect(() => {
+    if (!isCollabMode || !isVfsMode) {
+      presenceManagerRef.current?.updateActiveFile(null, null);
+      return;
+    }
+    const fileId = activeVfsWorkspace.activeFileId;
+    const node = fileId ? activeVfsWorkspace.nodes[fileId] : null;
+    const filePath = node && node.type === 'file' ? getNodePath(activeVfsWorkspace.nodes, node.id) : null;
+    presenceManagerRef.current?.updateActiveFile(fileId, filePath);
+  }, [isCollabMode, isVfsMode, activeVfsWorkspace.activeFileId, activeVfsWorkspace.nodes]);
 
   useEffect(() => {
     presenceManagerRef.current?.setHideOwnCursor(hideOwnCursor);
@@ -2432,6 +2405,22 @@ export default function App() {
     pendingConfirmChunks: null,
     presentationContext: null,
   });
+
+  // Tạm dừng hiệu ứng canvas nền khi lớp phủ toàn màn hình đang che kín viewport
+  useEffect(() => {
+    const covered =
+      isLearningOpen ||
+      isTemplatesDrawerOpen ||
+      Boolean(previewingTemplate) ||
+      replayModalState.isOpen;
+    setFullOverlayPaused('main-overlay', covered);
+    return () => setFullOverlayPaused('main-overlay', false);
+  }, [
+    isLearningOpen,
+    isTemplatesDrawerOpen,
+    previewingTemplate,
+    replayModalState.isOpen,
+  ]);
 
   const handleOpenPersonalReplay = useCallback(
     async (targetProject?: Project) => {
@@ -4630,8 +4619,8 @@ export default function App() {
 
   const handleVfsDuplicateNode = useCallback(
     (nodeId: string) => {
-      if (!isVfsMode || isCollabMode || isEditorReadOnly) return;
-      const current = vfsWorkspaceRef.current;
+      if (!isVfsMode || isEditorReadOnly) return;
+      const current = activeVfsWorkspaceRef.current;
       const target = current.nodes[nodeId];
       if (!target || target.type !== 'file') return;
       const dotIdx = target.name.lastIndexOf('.');
@@ -4643,6 +4632,31 @@ export default function App() {
         copyIdx += 1;
         candidateName = `${base}-copy-${copyIdx}${ext}`;
       }
+
+      if (isCollabMode) {
+        const provider = collabProviderRef.current;
+        if (!provider) {
+          showToast('Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.', 'warning');
+          return;
+        }
+        const res = provider.createVfsNodeAtPath(target.parentId, 'file', candidateName);
+        if (!res.ok) {
+          showToast(res.error || 'Không thể nhân bản tệp.', 'warning');
+          return;
+        }
+        if (!target.kind || target.kind === 'text') {
+          provider.setFileCode(res.id, target.content || '');
+        }
+        commitCollabVfsWorkspace((prev) => ({
+          ...prev,
+          openFileIds: prev.openFileIds.includes(res.id) ? prev.openFileIds : [...prev.openFileIds, res.id],
+          activeFileId: res.id,
+          expandedFolderIds: { ...prev.expandedFolderIds, ...res.expandedFolderIds },
+        }));
+        showToast(`Đã nhân bản thành "${res.finalName}"`, 'success');
+        return;
+      }
+
       const res = createNodesAtPath(current.nodes, target.parentId, 'file', candidateName, {
         contentOverride: target.content || '',
       });
@@ -4671,7 +4685,16 @@ export default function App() {
       scheduleVfsPreviewAndChecks(nextState, true);
       showToast(`Đã nhân bản thành "${candidateName}"`, 'success');
     },
-    [isVfsMode, isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
+    [
+      isVfsMode,
+      isCollabMode,
+      isEditorReadOnly,
+      activeVfsWorkspaceRef,
+      commitCollabVfsWorkspace,
+      commitVfsWorkspace,
+      scheduleVfsPreviewAndChecks,
+      showToast,
+    ]
   );
 
   const getVfsReferenceCount = useCallback((nodeId: string): number => {
@@ -4959,10 +4982,20 @@ export default function App() {
       const current = activeVfsWorkspaceRef.current;
       const basePath = fromPath || compiledPreview.activeHtmlPath || 'index.html';
       const targetPath = resolveRelativeVfsPath(basePath, href);
-      const targetNode = targetPath ? findNodeByPath(current.nodes, targetPath, 'file') : null;
+      let targetNode = targetPath ? findNodeByPath(current.nodes, targetPath, 'file') : null;
+      if (!targetNode && targetPath) {
+        const trimmedNoHash = href.split('#')[0].split('?')[0].trim();
+        if (trimmedNoHash.endsWith('/')) {
+          targetNode = findNodeByPath(current.nodes, `${targetPath}/index.html`, 'file');
+        } else if (!/\.[a-z0-9]+$/i.test(targetPath)) {
+          targetNode =
+            findNodeByPath(current.nodes, `${targetPath}/index.html`, 'file') ||
+            findNodeByPath(current.nodes, `${targetPath}.html`, 'file');
+        }
+      }
 
-      if (!targetNode || !isHtmlFileName(targetNode.name)) {
-        const msg = `Không tìm thấy trang HTML "${targetPath || href}" trong dự án.`;
+      if (!targetNode) {
+        const msg = `Không tìm thấy tệp "${targetPath || href}" trong dự án.`;
         showToast(msg, 'warning');
         handleRuntimeMessage({
           id: `vfs_nav_${Date.now()}`,
@@ -4975,8 +5008,27 @@ export default function App() {
         return;
       }
 
+      if (!isHtmlFileName(targetNode.name)) {
+        const nextOpen = current.openFileIds.includes(targetNode.id)
+          ? current.openFileIds
+          : [...current.openFileIds, targetNode.id];
+        const nextState: VfsWorkspaceState = {
+          ...current,
+          openFileIds: nextOpen,
+          activeFileId: targetNode.id,
+        };
+        if (isCollabMode) {
+          commitCollabVfsWorkspace(nextState);
+        } else {
+          commitVfsWorkspace(nextState);
+        }
+        showToast(`Đã mở tệp "${targetPath || targetNode.name}" trong trình soạn thảo.`, 'info');
+        return;
+      }
+
       if (current.activePreviewHtmlId && current.activePreviewHtmlId !== targetNode.id) {
         setPreviewNavHistory((prev) => [...prev.slice(-29), current.activePreviewHtmlId!]);
+        setPreviewForwardHistory([]);
       }
       const nextState: VfsWorkspaceState = {
         ...current,
@@ -5732,31 +5784,41 @@ export default function App() {
     handleVfsCodeChange,
   ]);
 
-  // Keyboard shortcuts (Ctrl+Enter / Cmd+Enter to Run, Ctrl+S to Save, Alt+Shift+F fallback to Format)
-  const shortcutHandlersRef = useRef({
-    handleRun,
-    handleManualSave,
-    handleFormatCode,
-  });
-  shortcutHandlersRef.current = { handleRun, handleManualSave, handleFormatCode };
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-        e.preventDefault();
-        shortcutHandlersRef.current.handleRun();
-      } else if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-        e.preventDefault();
-        shortcutHandlersRef.current.handleManualSave();
-      } else if (!e.defaultPrevented && e.altKey && e.shiftKey && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        shortcutHandlersRef.current.handleFormatCode();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  // Unified global keyboard shortcuts
+  useGlobalKeyboardShortcuts(
+    {
+      onToggleCommandPalette: () => setIsCommandPaletteOpen((prev) => !prev),
+      onToggleQuickOpen: () => setIsQuickOpenOpen((prev) => !prev),
+      onToggleGlobalSearch: () => setIsGlobalSearchOpen((prev) => !prev),
+      onToggleExplorer: () => {
+        if (isCollabMode) {
+          commitCollabVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
+        } else {
+          commitVfsWorkspace((prev) => ({ ...prev, isExplorerOpen: !prev.isExplorerOpen }));
+        }
+      },
+      onNewProject: handleOpenNewProjectModal,
+      onToggleExpandCode: handleToggleExpandCode,
+      onToggleExpandPreview: handleToggleExpandPreview,
+      onCollapseExpandedPane: () => {
+        setExpandedPane(null);
+        setEditorFocusNonce((n) => n + 1);
+      },
+      onRun: handleRun,
+      onSave: handleManualSave,
+      onFormat: handleFormatCode,
+    },
+    {
+      isLearningOpen,
+      isVfsMode,
+      hasExpandedPane: expandedPaneRef.current !== null,
+      isAnyOverlayOpen:
+        isCommandPaletteOpen ||
+        isProjectsPanelOpen ||
+        isTemplatesDrawerOpen ||
+        isPersonalizeOpen,
+    }
+  );
 
   const openAuth = useCallback((mode: 'login' | 'signup') => {
     setAuthModalInitialMode(mode);
@@ -6123,17 +6185,19 @@ export default function App() {
       >
         {hasMountedLearn && (
           <div className={isLearningOpen ? 'flex-1 min-h-0 overflow-hidden' : 'hidden'}>
-            <LearnPage
-              onBackToEditor={() => setIsLearningOpen(false)}
-              onGoHome={handleGoHome}
-              onOpenInEditor={handleOpenLessonInEditor}
-              theme={theme}
-              onToggleTheme={handleToggleTheme}
-              initialTarget={learningTarget}
-              cheatSheetTarget={cheatSheetTarget}
-              closeMenusNonce={closeMenusNonce}
-              onRouteStateChange={handleLearnRouteStateChange}
-            />
+            <Suspense fallback={null}>
+              <LearnPage
+                onBackToEditor={() => setIsLearningOpen(false)}
+                onGoHome={handleGoHome}
+                onOpenInEditor={handleOpenLessonInEditor}
+                theme={theme}
+                onToggleTheme={handleToggleTheme}
+                initialTarget={learningTarget}
+                cheatSheetTarget={cheatSheetTarget}
+                closeMenusNonce={closeMenusNonce}
+                onRouteStateChange={handleLearnRouteStateChange}
+              />
+            </Suspense>
           </div>
         )}
         <div
@@ -6497,7 +6561,7 @@ export default function App() {
               onVfsImportFiles={handleVfsImportFiles}
               onVfsResetSample={handleRequestResetSampleProject}
               onVfsExportZip={handleExportZip}
-              onVfsDuplicateNode={isVfsMode && !isCollabMode ? handleVfsDuplicateNode : undefined}
+              onVfsDuplicateNode={isVfsMode && !isEditorReadOnly ? handleVfsDuplicateNode : undefined}
               onVfsOpenZipImport={isVfsMode ? handleTriggerImportZip : undefined}
               getVfsReferenceCount={isVfsMode ? getVfsReferenceCount : undefined}
               issueCountsByFileId={isVfsMode ? issueCountsByFileId : undefined}
@@ -6668,13 +6732,17 @@ export default function App() {
         onSuccess={(msg) => showToast(msg)}
       />
 
-      {/* Cloud Diagnostic Modal */}
-      <CloudDiagnosticModal
-        isOpen={isCloudDiagnosticOpen}
-        onClose={() => setIsCloudDiagnosticOpen(false)}
-        activeCollabProject={activeCollabProject}
-        ownedCollabProjects={collabProjects.filter((p) => p.ownerId === currentUser?.uid)}
-      />
+      {/* Cloud Diagnostic Modal (lazy) */}
+      {isCloudDiagnosticOpen && (
+        <Suspense fallback={null}>
+          <CloudDiagnosticModal
+            isOpen={isCloudDiagnosticOpen}
+            onClose={() => setIsCloudDiagnosticOpen(false)}
+            activeCollabProject={activeCollabProject}
+            ownedCollabProjects={collabProjects.filter((p) => p.ownerId === currentUser?.uid)}
+          />
+        </Suspense>
+      )}
 
       {/* Projects Drawer Panel */}
       <ProjectsPanel
@@ -6729,47 +6797,59 @@ export default function App() {
         }}
       />
 
-      {/* Template Browser & Preview Modal */}
-      <TemplatesDrawer
-        isOpen={isTemplatesDrawerOpen}
-        onClose={() => setIsTemplatesDrawerOpen(false)}
-        onSelectTemplate={handleSelectTemplate}
-        onOpenTemplatePreview={(tmpl) => setPreviewingTemplate(tmpl)}
-        activeTemplateId={activeTemplateId}
-        favoriteIds={templatePrefs.favorites}
-        recentIds={templatePrefs.recentIds}
-        onToggleFavorite={handleToggleFavoriteTemplate}
-      />
+      {/* Template Browser & Preview Modal (lazy) */}
+      {isTemplatesDrawerOpen && (
+        <Suspense fallback={null}>
+          <TemplatesDrawer
+            isOpen={isTemplatesDrawerOpen}
+            onClose={() => setIsTemplatesDrawerOpen(false)}
+            onSelectTemplate={handleSelectTemplate}
+            onOpenTemplatePreview={(tmpl) => setPreviewingTemplate(tmpl)}
+            activeTemplateId={activeTemplateId}
+            favoriteIds={templatePrefs.favorites}
+            recentIds={templatePrefs.recentIds}
+            onToggleFavorite={handleToggleFavoriteTemplate}
+          />
+        </Suspense>
+      )}
 
-      <TemplatePreviewModal
-        template={previewingTemplate}
-        isOpen={!!previewingTemplate}
-        onClose={() => setPreviewingTemplate(null)}
-        onUseTemplate={handleSelectTemplate}
-        onCreateProjectFromTemplate={(tmpl) => {
-          void handleCreateNewProjectFromTemplate(tmpl);
-        }}
-        isFavorite={Boolean(
-          previewingTemplate && templatePrefs.favorites.includes(previewingTemplate.id)
-        )}
-        onToggleFavorite={handleToggleFavoriteTemplate}
-        onOpenRelatedLesson={handleOpenRelatedLessonFromTemplate}
-        isApplyDisabled={isEditorReadOnly}
-        applyDisabledReason={
-          isCollabViewer
-            ? 'Thành viên chỉ xem không thể áp dụng mẫu vào dự án nhóm'
-            : isCollabLockReadOnly
-            ? 'Phiên chỉnh sửa khác đang giữ khóa dự án này'
-            : 'Bạn đang ở chế độ chỉ đọc'
-        }
-      />
+      {previewingTemplate && (
+        <Suspense fallback={null}>
+          <TemplatePreviewModal
+            template={previewingTemplate}
+            isOpen={!!previewingTemplate}
+            onClose={() => setPreviewingTemplate(null)}
+            onUseTemplate={handleSelectTemplate}
+            onCreateProjectFromTemplate={(tmpl) => {
+              void handleCreateNewProjectFromTemplate(tmpl);
+            }}
+            isFavorite={Boolean(
+              previewingTemplate && templatePrefs.favorites.includes(previewingTemplate.id)
+            )}
+            onToggleFavorite={handleToggleFavoriteTemplate}
+            onOpenRelatedLesson={handleOpenRelatedLessonFromTemplate}
+            isApplyDisabled={isEditorReadOnly}
+            applyDisabledReason={
+              isCollabViewer
+                ? 'Thành viên chỉ xem không thể áp dụng mẫu vào dự án nhóm'
+                : isCollabLockReadOnly
+                ? 'Phiên chỉnh sửa khác đang giữ khóa dự án này'
+                : 'Bạn đang ở chế độ chỉ đọc'
+            }
+          />
+        </Suspense>
+      )}
 
-      {/* Personalization Drawer */}
-      <PersonalizationDrawer
-        isOpen={isPersonalizeOpen}
-        onClose={() => setIsPersonalizeOpen(false)}
-        onTriggerTestPattern={handleTriggerTestPattern}
-      />
+      {/* Personalization Drawer (lazy) */}
+      {isPersonalizeOpen && (
+        <Suspense fallback={null}>
+          <PersonalizationDrawer
+            isOpen={isPersonalizeOpen}
+            onClose={() => setIsPersonalizeOpen(false)}
+            onTriggerTestPattern={handleTriggerTestPattern}
+          />
+        </Suspense>
+      )}
 
       {/* Command Palette */}
       <CommandPalette
@@ -6804,9 +6884,17 @@ export default function App() {
         onOpenProjects={() => setIsProjectsPanelOpen(true)}
         onOpenJoinByCode={handleOpenJoinByCode}
         onOpenTemplates={() => setIsTemplatesDrawerOpen(true)}
-        onOpenLearn={() => {
+        onOpenLearn={(lessonSlug, courseId) => {
+          if (lessonSlug) {
+            setLearningTarget({
+              courseId: courseId || 'html',
+              slug: lessonSlug,
+              nonce: Date.now() + Math.random(),
+            });
+          }
           setHasMountedLearn(true);
           setIsLearningOpen(true);
+          setIsCommandPaletteOpen(false);
         }}
         onOpenReplay={
           !isSharedView && (activeCollabProject || activeProject)
@@ -7170,18 +7258,20 @@ export default function App() {
         projectTitle={projectTitle}
       />
 
-      {/* Time-lapse Replay Player Modal */}
-      <ReplayPlayerModal
-        isOpen={replayModalState.isOpen}
-        onClose={() => {
-          replayRequestSeqRef.current += 1;
-          setReplayModalState((prev) => ({
-            ...prev,
-            isOpen: false,
-            isLoading: false,
-            pendingConfirmChunks: null,
-          }));
-        }}
+      {/* Time-lapse Replay Player Modal (lazy) */}
+      {replayModalState.isOpen && (
+        <Suspense fallback={null}>
+          <ReplayPlayerModal
+            isOpen={replayModalState.isOpen}
+            onClose={() => {
+              replayRequestSeqRef.current += 1;
+              setReplayModalState((prev) => ({
+                ...prev,
+                isOpen: false,
+                isLoading: false,
+                pendingConfirmChunks: null,
+              }));
+            }}
         projectTitle={replayModalState.projectTitle}
         timeline={replayModalState.timeline}
         isLoading={replayModalState.isLoading}
@@ -7212,6 +7302,8 @@ export default function App() {
             : undefined
         }
       />
+        </Suspense>
+      )}
 
       {/* Team Chat Strip (Stage 4) */}
       {!isLearningOpen && activeCollabProject && currentUser && !isSharedView && (

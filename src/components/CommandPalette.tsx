@@ -30,7 +30,9 @@ import {
 } from 'lucide-react';
 import { Kbd } from './ui/Kbd';
 import { Project, WorkspacePreset } from '../types';
+import { CourseId } from '../types/learning';
 import { LESSONS } from '../data/lessons';
+import { CSS_LESSONS } from '../data/lessons-css';
 import { JS_LESSONS } from '../data/lessons-js';
 
 export interface CommandPaletteProps {
@@ -63,7 +65,7 @@ export interface CommandPaletteProps {
   onOpenProjects: () => void;
   onOpenJoinByCode?: () => void;
   onOpenTemplates: () => void;
-  onOpenLearn: (lessonSlug?: string) => void;
+  onOpenLearn: (lessonSlug?: string, courseId?: CourseId) => void;
   onOpenReplay?: () => void;
   onOpenQuickOpen?: () => void;
   onOpenGlobalSearch?: () => void;
@@ -128,14 +130,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
-    }
+    if (!isOpen) return;
+    setQuery('');
+    setSelectedIndex(0);
+    const focusTimer = setTimeout(() => inputRef.current?.focus(), 50);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      clearTimeout(focusTimer);
+      document.body.style.overflow = prevOverflow;
+    };
   }, [isOpen]);
 
   // Built-in commands list
@@ -424,15 +428,26 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       });
     }
 
-    // Add Lessons
+    // Add Lessons (HTML, CSS, JS)
     LESSONS.forEach((lesson) => {
       list.push({
         id: `lesson-html-${lesson.id}`,
         title: `Bài học HTML ${lesson.order}: ${lesson.title}`,
         category: 'lessons',
         icon: <GraduationCap className="w-4 h-4 text-accent" strokeWidth={1.5} />,
-        action: () => onOpenLearn(lesson.slug),
+        action: () => onOpenLearn(lesson.slug, 'html'),
         keywords: ['html', 'bai hoc', lesson.title.toLowerCase(), ...(lesson.tags || [])],
+      });
+    });
+
+    CSS_LESSONS.forEach((lesson) => {
+      list.push({
+        id: `lesson-css-${lesson.id}`,
+        title: `Bài học CSS ${lesson.order}: ${lesson.title}`,
+        category: 'lessons',
+        icon: <GraduationCap className="w-4 h-4 text-info" strokeWidth={1.5} />,
+        action: () => onOpenLearn(lesson.slug, 'css'),
+        keywords: ['css', 'style', 'bai hoc', lesson.title.toLowerCase(), ...(lesson.tags || [])],
       });
     });
 
@@ -442,7 +457,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         title: `Bài học JS ${lesson.order}: ${lesson.title}`,
         category: 'lessons',
         icon: <GraduationCap className="w-4 h-4 text-warning" strokeWidth={1.5} />,
-        action: () => onOpenLearn(lesson.slug),
+        action: () => onOpenLearn(lesson.slug, 'js'),
         keywords: ['js', 'javascript', 'bai hoc', lesson.title.toLowerCase(), ...(lesson.tags || [])],
       });
     });

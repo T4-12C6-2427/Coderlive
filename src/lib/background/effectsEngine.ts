@@ -1,4 +1,10 @@
 import { EffectCategoryId, EffectConfig, EffectId, ThemeSettings } from '../../types/theme';
+import {
+  getCurrentPerfProfile,
+  isFullOverlayPaused,
+  subscribeFullOverlayPause,
+  subscribePerfTier,
+} from '../adaptivePerformance';
 
 export interface EffectCategoryMeta {
   id: EffectCategoryId;
@@ -196,6 +202,9 @@ export class BackgroundCanvasEngine {
   private lastRenderTime = 0;
   private elapsedSec = 0;
   private isTabHidden = false;
+  private isOverlayPaused = false;
+  private unsubPerfTier: (() => void) | null = null;
+  private unsubOverlayPause: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
   // Mouse wind & burst state
@@ -241,6 +250,31 @@ export class BackgroundCanvasEngine {
     });
     this.resizeObserver.observe(container);
 
+    this.isOverlayPaused = isFullOverlayPaused();
+    this.unsubPerfTier = subscribePerfTier(() => {
+      if (!this.snapshot) return;
+      this.syncSize(this.containerEl);
+      if (this.snapshot.activeEffects.length > 0) {
+        this.rebuildPools();
+        if (this.snapshot.reducedMotion) {
+          this.drawStaticReducedFrame();
+        }
+      }
+    });
+    this.unsubOverlayPause = subscribeFullOverlayPause((paused) => {
+      this.isOverlayPaused = paused;
+      if (paused) {
+        this.stopLoop();
+      } else if (
+        this.snapshot &&
+        !this.isTabHidden &&
+        this.snapshot.activeEffects.length > 0 &&
+        !this.snapshot.reducedMotion
+      ) {
+        this.startLoop();
+      }
+    });
+
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
     window.addEventListener('pointermove', this.handlePointerMove, { passive: true });
     window.addEventListener('pointerdown', this.handlePointerDown, { passive: true });
@@ -248,6 +282,7 @@ export class BackgroundCanvasEngine {
 
   private getEffectiveDpr(): number {
     const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const profileMaxDpr = getCurrentPerfProfile().maxDpr;
     const nav = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { deviceMemory?: number })
       : undefined;
@@ -259,9 +294,9 @@ export class BackgroundCanvasEngine {
       return 1;
     }
     if (isLowPowerMobileDevice()) {
-      return Math.min(rawDpr, 1.25);
+      return Math.min(rawDpr, 1.25, profileMaxDpr);
     }
-    return Math.min(rawDpr, 2);
+    return Math.min(rawDpr, 2, profileMaxDpr);
   }
 
   private syncSize(container: HTMLElement): void {
@@ -319,7 +354,7 @@ export class BackgroundCanvasEngine {
       return;
     }
 
-    if (!this.isTabHidden && this.rafId === null) {
+    if (!this.isTabHidden && !this.isOverlayPaused && this.rafId === null) {
       this.startLoop();
     }
   }
@@ -329,9 +364,10 @@ export class BackgroundCanvasEngine {
     if (!this.snapshot) return;
 
     const { activeEffects, settings } = this.snapshot;
+    const profileFactor = getCurrentPerfProfile().particleFactor;
     const batteryFactor = settings.batterySaver ? 0.5 : 1;
     const mobileFactor = isLowPowerMobileDevice() ? 0.55 : 1;
-    const scaleFactor = batteryFactor * mobileFactor;
+    const scaleFactor = Math.min(1, batteryFactor * mobileFactor * profileFactor);
     let cursor = 0;
 
     for (let slotIdx = 0; slotIdx < activeEffects.length; slotIdx++) {
@@ -458,7 +494,12 @@ export class BackgroundCanvasEngine {
     this.isTabHidden = document.visibilityState === 'hidden';
     if (this.isTabHidden) {
       this.stopLoop();
-    } else if (this.snapshot && this.snapshot.activeEffects.length > 0 && !this.snapshot.reducedMotion) {
+    } else if (
+      !this.isOverlayPaused &&
+      this.snapshot &&
+      this.snapshot.activeEffects.length > 0 &&
+      !this.snapshot.reducedMotion
+    ) {
       this.startLoop();
     }
   };
@@ -516,12 +557,22 @@ export class BackgroundCanvasEngine {
 
   private tick = (now: number): void => {
     this.rafId = null;
-    if (!this.snapshot || this.isTabHidden || this.snapshot.reducedMotion || this.snapshot.activeEffects.length === 0) {
+    if (
+      !this.snapshot ||
+      this.isTabHidden ||
+      this.isOverlayPaused ||
+      this.snapshot.reducedMotion ||
+      this.snapshot.activeEffects.length === 0
+    ) {
       return;
     }
 
-    const shouldThrottleFps = this.snapshot.settings.batterySaver || isLowPowerMobileDevice();
-    const minFrameMs = shouldThrottleFps ? 1000 / 30 : 0;
+    const profileFps = getCurrentPerfProfile().targetCanvasFps;
+    const targetFps =
+      this.snapshot.settings.batterySaver || isLowPowerMobileDevice()
+        ? Math.min(30, profileFps)
+        : profileFps;
+    const minFrameMs = targetFps < 60 ? 1000 / Math.max(10, targetFps) : 0;
     if (minFrameMs > 0 && now - this.lastRenderTime < minFrameMs) {
       this.rafId = requestAnimationFrame(this.tick);
       return;
@@ -699,6 +750,10 @@ export class BackgroundCanvasEngine {
 
   public destroy(): void {
     this.stopLoop();
+    this.unsubPerfTier?.();
+    this.unsubPerfTier = null;
+    this.unsubOverlayPause?.();
+    this.unsubOverlayPause = null;
     this.resizeObserver?.disconnect();
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     window.removeEventListener('pointermove', this.handlePointerMove);

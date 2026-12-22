@@ -113,20 +113,33 @@ function getLineColAtOffset(text: string, offset: number): { line: number; col: 
   return { line, col: Math.max(1, limit - lineStart + 1) };
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function getAttrValue(attrsText: string, attrName: string): string | null {
-  const regex = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const escaped = escapeRegex(attrName);
+  const regex = new RegExp(
+    `(?:^|\\s)${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`,
+    'i'
+  );
   const m = attrsText.match(regex);
   if (!m) return null;
   return (m[1] ?? m[2] ?? m[3] ?? '').trim();
 }
 
 function hasBooleanAttr(attrsText: string, attrName: string): boolean {
-  const regex = new RegExp(`(?:^|\\s)${attrName}(?=\\s|=|$)`, 'i');
+  const escaped = escapeRegex(attrName);
+  const regex = new RegExp(`(?:^|\\s)${escaped}(?=\\s|=|$)`, 'i');
   return regex.test(attrsText);
 }
 
 function removeAttr(attrsText: string, attrName: string): string {
-  const regex = new RegExp(`\\s*\\b${attrName}\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'>]+)`, 'gi');
+  const escaped = escapeRegex(attrName);
+  const regex = new RegExp(
+    `(?:^|\\s)${escaped}\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'>]+)`,
+    'gi'
+  );
   return attrsText.replace(regex, '');
 }
 
@@ -949,8 +962,9 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
             const dataUrl = fileToDataUrl(target);
             if (dataUrl) {
               referencedAssets.add(target.path);
+              const escapedSrc = escapeRegex(src);
               fullTag = fullTag.replace(
-                new RegExp(`(\\bsrc\\s*=\\s*)(?:"${src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"|'${src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}')`, 'i'),
+                new RegExp(`((?:^|\\s)src\\s*=\\s*)(?:"${escapedSrc}"|'${escapedSrc}'|${escapedSrc}(?=[\\s/>]))`, 'i'),
                 `$1"${dataUrl}"`
               );
             }

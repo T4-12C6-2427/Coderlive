@@ -248,6 +248,7 @@ export function buildRuntimeCaptureScript(
       try {
         if (!e || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
         var target = e.target;
+        if (target && target.nodeType !== 1) target = target.parentElement;
         if (!target || typeof target.closest !== 'function') return;
         var anchor = target.closest('a[href]');
         if (!anchor) return;
@@ -256,7 +257,8 @@ export function buildRuntimeCaptureScript(
         if (rawHref.charAt(0) === '#') {
           var targetId = rawHref.slice(1);
           if (targetId) {
-            var el = document.getElementById(targetId) || document.querySelector('[name="' + targetId.replace(/"/g, '\\"') + '"]');
+            var namedEls = document.getElementsByName ? document.getElementsByName(targetId) : null;
+            var el = document.getElementById(targetId) || (namedEls && namedEls.length ? namedEls[0] : null);
             if (el && typeof el.scrollIntoView === 'function') {
               e.preventDefault();
               el.scrollIntoView({ behavior: 'smooth' });
@@ -270,7 +272,7 @@ export function buildRuntimeCaptureScript(
           emit({ sourceType: 'notice', type: 'info', message: 'Liên kết (' + rawHref + ') bị chặn trong khung xem trước sandbox.' });
           return;
         }
-        if (/^(https?:)?\/\//i.test(rawHref)) {
+        if (/^(https?:)?\\/\\//i.test(rawHref)) {
           e.preventDefault();
           emit({ sourceType: 'notice', type: 'info', message: 'Liên kết ngoài không thể mở trong khung xem trước sandbox: ' + rawHref });
           return;
@@ -289,6 +291,7 @@ export function buildRuntimeCaptureScript(
 
     document.addEventListener('submit', function(e) {
       try {
+        if (!e || e.defaultPrevented) return;
         e.preventDefault();
         emit({
           sourceType: 'form',
@@ -296,13 +299,13 @@ export function buildRuntimeCaptureScript(
           message: 'Biểu mẫu chỉ chạy thử, không gửi đi đâu'
         });
       } catch (formErr) {}
-    }, true);
+    }, false);
 
     try {
       var origWinOpen = window.open;
       window.open = function(url) {
         var s = url ? String(url).trim() : '';
-        if (s && !/^(https?:)?\/\//i.test(s) && !/^(javascript:|mailto:|tel:|data:|blob:)/i.test(s)) {
+        if (s && !/^(https?:)?\\/\\//i.test(s) && !/^(javascript:|mailto:|tel:|data:|blob:)/i.test(s)) {
           emit({
             sourceType: 'navigate',
             type: 'info',

@@ -14,15 +14,20 @@ import {
   User,
 } from 'lucide-react';
 import { CodeTemplate } from '../types';
+import { isLowPowerMobileDevice } from '../lib/background/effectsEngine';
 
-const MAX_CONCURRENT_RENDERS = 6;
+function getMaxConcurrentRenders(): number {
+  return isLowPowerMobileDevice() ? 3 : 6;
+}
+
 let activeRenderCount = 0;
 const waitQueue: Array<{ id: number; start: () => void }> = [];
 let nextTicketId = 1;
 
 function enqueueThumbnailRender(start: () => void): () => void {
   const id = nextTicketId++;
-  if (activeRenderCount < MAX_CONCURRENT_RENDERS) {
+  const limit = getMaxConcurrentRenders();
+  if (activeRenderCount < limit) {
     activeRenderCount++;
     start();
   } else {
@@ -39,7 +44,8 @@ function enqueueThumbnailRender(start: () => void): () => void {
       return;
     }
     activeRenderCount = Math.max(0, activeRenderCount - 1);
-    while (activeRenderCount < MAX_CONCURRENT_RENDERS && waitQueue.length > 0) {
+    const maxNow = getMaxConcurrentRenders();
+    while (activeRenderCount < maxNow && waitQueue.length > 0) {
       const next = waitQueue.shift();
       if (next) {
         activeRenderCount++;
@@ -49,10 +55,59 @@ function enqueueThumbnailRender(start: () => void): () => void {
   };
 }
 
+function buildInlineMultiFileThumbnail(template: CodeTemplate): { html: string; css: string; js: string } | null {
+  const files = template.files;
+  if (!files || files.length === 0) return null;
+  const entry =
+    files.find((f) => f.path.toLowerCase() === 'index.html') ||
+    files.find((f) => /\.html?$/i.test(f.path));
+  if (!entry) return null;
+
+  let html = entry.content || '';
+  const cssParts: string[] = [];
+
+  // Inline linked stylesheets from template.files
+  html = html.replace(/<link\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>/gi, (tag, href: string) => {
+    if (!/stylesheet/i.test(tag)) return '';
+    const norm = href.replace(/^\.\//, '').replace(/^\//, '').toLowerCase();
+    const matched = files.find((f) => f.path.toLowerCase() === norm);
+    if (matched) {
+      cssParts.push(matched.content || '');
+      return '';
+    }
+    return '';
+  });
+
+  // Replace relative image refs with inline data URIs when available
+  html = html.replace(/(<img\b[^>]*?(?:^|\s)src\s*=\s*["'])([^"']+)(["'])/gi, (full, pre: string, src: string, post: string) => {
+    const norm = src.replace(/^\.\//, '').replace(/^\//, '').toLowerCase();
+    const matched = files.find((f) => f.path.toLowerCase() === norm);
+    if (!matched) return full;
+    if (matched.data) {
+      const mime = matched.mime || 'application/octet-stream';
+      return `${pre}data:${mime};base64,${matched.data}${post}`;
+    }
+    if (matched.kind === 'image' && matched.content && matched.content.startsWith('data:')) {
+      return `${pre}${matched.content}${post}`;
+    }
+    return full;
+  });
+
+  // Strip external script tags for static snapshot thumbnail
+  html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+
+  return {
+    html,
+    css: cssParts.join('\n'),
+    js: '',
+  };
+}
+
 function buildThumbnailSrcDoc(template: CodeTemplate): string {
-  const rawHtml = template.htmlCode || '';
-  const rawCss = template.cssCode || '';
-  const rawJs = template.jsCode || '';
+  const multi = buildInlineMultiFileThumbnail(template);
+  const rawHtml = multi ? multi.html : template.htmlCode || '';
+  const rawCss = multi ? multi.css : template.cssCode || '';
+  const rawJs = multi ? multi.js : template.jsCode || '';
 
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -62,17 +117,30 @@ function buildThumbnailSrcDoc(template: CodeTemplate): string {
   <style>
     html { background-color: #ffffff; }
     html, body { overflow: hidden !important; pointer-events: none !important; user-select: none !important; }
-    * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    *, *::before, *::after { animation: none !important; transition: none !important; }
   </style>
   <style>${rawCss}</style>
+  <script>
+    (function() {
+      var rafCount = 0;
+      var origRaf = window.requestAnimationFrame;
+      window.requestAnimationFrame = function(cb) {
+        if (rafCount >= 2 || typeof origRaf !== 'function') return 0;
+        rafCount++;
+        return origRaf.call(window, cb);
+      };
+      window.setInterval = function() { return 0; };
+      var origSetTimeout = window.setTimeout;
+      window.setTimeout = function(cb, ms) {
+        if ((ms || 0) > 250) return 0;
+        return origSetTimeout.apply(window, arguments);
+      };
+    })();
+  </script>
 </head>
 <body>
 ${rawHtml}
-<script>
-try {
-  ${rawJs}
-} catch (e) {}
-</script>
+${rawJs ? `<script>\ntry {\n${rawJs}\n} catch (e) {}\n</script>` : ''}
 </body>
 </html>`;
 }
@@ -120,9 +188,9 @@ export interface TemplateThumbnailProps {
 const VIRTUAL_WIDTH = 1024;
 const VIRTUAL_HEIGHT = 640;
 
-export const TemplateThumbnail: React.FC<TemplateThumbnailProps> = ({ template }) => {
+const TemplateThumbnailInner: React.FC<TemplateThumbnailProps> = ({ template }) => {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [isVisible, setIsVisible] = useState(false);
+  const [isInView, setIsInView] = useState(false);
   const [canMountIframe, setCanMountIframe] = useState(false);
   const [isLoaded, setIsLoaded] = useState(false);
   const [hasFailed, setHasFailed] = useState(false);
@@ -130,12 +198,13 @@ export const TemplateThumbnail: React.FC<TemplateThumbnailProps> = ({ template }
   const releaseSlotRef = useRef<(() => void) | null>(null);
 
   const srcDoc = useMemo(() => {
+    if (!isInView) return '';
     try {
       return buildThumbnailSrcDoc(template);
     } catch {
       return '';
     }
-  }, [template]);
+  }, [template, isInView]);
 
   // Measure container width to scale 1024x640 preview cleanly
   useEffect(() => {
@@ -155,36 +224,37 @@ export const TemplateThumbnail: React.FC<TemplateThumbnailProps> = ({ template }
     return () => ro.disconnect();
   }, []);
 
-  // Observe card visibility lazily
+  // Observe card visibility dynamically and unmount off-screen iframes to keep FPS high
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     if (typeof IntersectionObserver === 'undefined') {
-      setIsVisible(true);
+      setIsInView(true);
       return;
     }
 
     const io = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setIsVisible(true);
-            io.disconnect();
-            break;
+          const visible = entry.isIntersecting;
+          setIsInView(visible);
+          if (!visible) {
+            setCanMountIframe(false);
+            setIsLoaded(false);
           }
         }
       },
-      { rootMargin: '120px' }
+      { rootMargin: '200px' }
     );
 
     io.observe(el);
     return () => io.disconnect();
   }, []);
 
-  // Acquire concurrency slot (at most 6 iframes rendering at once)
+  // Acquire concurrency slot when entering viewport
   useEffect(() => {
-    if (!isVisible || hasFailed || !srcDoc) return;
+    if (!isInView || hasFailed || !srcDoc) return;
 
     let cancelled = false;
     let safetyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -212,7 +282,7 @@ export const TemplateThumbnail: React.FC<TemplateThumbnailProps> = ({ template }
         releaseSlotRef.current = null;
       }
     };
-  }, [isVisible, hasFailed, srcDoc]);
+  }, [isInView, hasFailed, srcDoc]);
 
   const handleLoad = () => {
     setIsLoaded(true);
@@ -233,22 +303,23 @@ export const TemplateThumbnail: React.FC<TemplateThumbnailProps> = ({ template }
   return (
     <div
       ref={containerRef}
+      style={{ contain: 'layout style paint' }}
       className="relative w-full aspect-[16/10] overflow-hidden rounded-t-[var(--radius-md)] bg-panel border-b border-subtle select-none"
     >
       {/* Fallback / loading placeholder */}
-      {(!isLoaded || hasFailed) && (
+      {(!isLoaded || hasFailed || !isInView) && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-panel text-accent">
           <div className="w-11 h-11 rounded-[var(--radius-md)] bg-accent-soft border border-[var(--accent-base)]/25 flex items-center justify-center">
             <TemplateDomainIcon iconKey={template.iconKey} className="w-5 h-5 text-accent" />
           </div>
           <span className="text-[11px] font-medium text-muted">
-            {hasFailed ? template.category : 'Đang dựng xem trước...'}
+            {hasFailed ? template.category : isInView ? 'Đang dựng xem trước...' : template.category}
           </span>
         </div>
       )}
 
       {/* Sandboxed scaled live iframe (no allow-same-origin, pointer-events: none) */}
-      {canMountIframe && !hasFailed && srcDoc && (
+      {isInView && canMountIframe && !hasFailed && srcDoc && (
         <iframe
           srcDoc={srcDoc}
           sandbox="allow-scripts"
@@ -263,6 +334,7 @@ export const TemplateThumbnail: React.FC<TemplateThumbnailProps> = ({ template }
             height: `${VIRTUAL_HEIGHT}px`,
             transform: `scale(${scale})`,
             transformOrigin: 'top left',
+            contain: 'layout style paint',
           }}
           className={`block border-0 pointer-events-none transition-opacity duration-200 bg-elevated ${
             isLoaded ? 'opacity-100' : 'opacity-0'
@@ -272,3 +344,5 @@ export const TemplateThumbnail: React.FC<TemplateThumbnailProps> = ({ template }
     </div>
   );
 };
+
+export const TemplateThumbnail = React.memo(TemplateThumbnailInner);

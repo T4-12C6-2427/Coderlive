@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import JSZip from 'jszip';
 import {
   checkProjectFileLimits,
@@ -6,7 +7,9 @@ import {
   resolveLinkParts,
   validateStrictProjectPath,
 } from '../src/lib/projectFileRules';
+import { buildRuntimeCaptureScript } from '../src/lib/codeCompiler';
 import { resolveProject, rewriteEsModuleImports } from '../src/lib/resolveProject';
+import { resolveRelativeVfsPath } from '../src/lib/vfsUtils';
 import {
   extractLinkOccurrences,
   planLinkRewritesForRenameOrMove,
@@ -257,6 +260,64 @@ async function run(): Promise<void> {
     assert.ok(diags.some((d) => d.ruleId === 'missing-file'));
     assert.ok(diags.some((d) => d.ruleId === 'case-mismatch' && d.quickFix?.kind === 'replace-path'));
     assert.ok(diags.some((d) => d.ruleId === 'circular-import'));
+  });
+
+  await test('runtime capture script parses cleanly and intercepts relative link clicks', () => {
+    const scriptTag = buildRuntimeCaptureScript('tok_nav_test', {
+      currentHtmlPath: 'pages/home.html',
+      enableNavigation: true,
+    });
+    const body = scriptTag.replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '');
+    const posted: Array<Record<string, unknown>> = [];
+    const clickHandlers: Array<(e: unknown) => void> = [];
+    const mockWindow = {
+      parent: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
+      addEventListener: () => {},
+      open: () => null,
+    };
+    const mockDoc = {
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        if (ev === 'click') clickHandlers.push(fn);
+      },
+      getElementById: () => null,
+      getElementsByName: () => [],
+    };
+    const ctx = vm.createContext({
+      window: mockWindow,
+      document: mockDoc,
+      console: { log() {}, warn() {}, error() {}, info() {} },
+      Error,
+      Element: class {},
+    });
+    vm.runInContext(body, ctx);
+    assert.equal(clickHandlers.length, 1);
+
+    let prevented = false;
+    const anchor = { getAttribute: (k: string) => (k === 'href' ? '../about.html#team' : null) };
+    const textTarget = {
+      nodeType: 3,
+      parentElement: { nodeType: 1, closest: (sel: string) => (sel === 'a[href]' ? anchor : null) },
+    };
+    clickHandlers[0]({
+      target: textTarget,
+      button: 0,
+      defaultPrevented: false,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].sourceType, 'navigate');
+    assert.equal(posted[0].resourceUrl, '../about.html#team');
+    assert.equal(posted[0].url, 'pages/home.html');
+    assert.equal(posted[0].token, 'tok_nav_test');
+    assert.equal(resolveRelativeVfsPath('pages/home.html', '../about.html#team'), 'about.html');
+    assert.equal(resolveRelativeVfsPath('index.html', 'trang%20phu.html'), 'trang phu.html');
   });
 
   console.log(`\nAll ${passed} multi-file tests passed!`);
