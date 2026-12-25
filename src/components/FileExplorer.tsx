@@ -5,10 +5,12 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileAudio,
   FileCode2,
   FileJson,
   FilePlus,
   FileText,
+  FileVideo,
   Folder,
   FolderArchive,
   FolderInput,
@@ -17,8 +19,10 @@ import {
   Image as ImageIcon,
   PanelLeftClose,
   Pencil,
+  Plus,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Square,
   Trash2,
   Upload,
@@ -41,11 +45,30 @@ import {
   arrayBufferToBase64,
   classifyFileByName,
   formatBytesVi,
+  getCloudBinaryThresholdBytes,
   isExecutableFileName,
   isLikelyBinaryBytes,
   stripUtf8Bom,
   validateAndCompressImageFile,
 } from '../lib/projectFileRules';
+import {
+  generateLocalAssetId,
+  isLocalAssetId,
+  saveLocalMediaBlob,
+} from '../lib/localMediaStorage';
+import {
+  isCloudAssetId,
+  isCloudStorageAvailable,
+  isGDriveRealAssetId,
+} from '../lib/cloudMediaStorage';
+import { CloudUploadTray, useCloudUploads } from './CloudUploadTray';
+import { GoogleDriveConnectButton } from './GoogleDriveConnectButton';
+import { useAuth } from '../contexts/AuthContext';
+import {
+  getMediaCategory,
+  isInsertableMediaFile,
+  MEDIA_DRAG_MIME,
+} from '../lib/mediaSnippetBuilder';
 import { stripVietnameseDiacritics } from '../lib/vfsDiagnostics';
 import { useCollabOnlineUsers } from '../lib/collabPresenceStore';
 import {
@@ -85,6 +108,8 @@ export interface ImportedVfsFileItem {
   mime?: string;
   data?: string;
   size?: number;
+  assetId?: string;
+  blob?: Blob;
 }
 
 interface FileExplorerProps {
@@ -110,6 +135,11 @@ interface FileExplorerProps {
   onOpenZipImport?: () => void;
   getReferenceCount?: (nodeId: string) => number;
   issueCountsByFileId?: Record<string, number>;
+  missingLocalAssetIds?: Set<string>;
+  projectId?: string;
+  onQuickInsertMedia?: (node: VfsNode, filePath: string) => void;
+  onOpenInsertMediaModal?: (node: VfsNode, filePath: string) => void;
+  onCopyMediaPath?: (filePath: string) => void;
   onNoticeToast?: (message: string, variant?: 'info' | 'warning') => void;
   onImportFiles?: (
     files: ImportedVfsFileItem[],
@@ -121,6 +151,7 @@ interface FileExplorerProps {
   isExportingZip?: boolean;
   isCollabMode?: boolean;
   currentUserId?: string;
+  canUseCloudStorage?: boolean;
   className?: string;
 }
 
@@ -160,7 +191,17 @@ const FileRowPresenceDots: React.FC<{
 });
 FileRowPresenceDots.displayName = 'FileRowPresenceDots';
 
-function FileTypeIcon({ fileName }: { fileName: string }) {
+function FileTypeIcon({ fileName, mime }: { fileName: string; mime?: string }) {
+  const cat = getMediaCategory(mime, fileName);
+  if (cat === 'image' || cat === 'gif') {
+    return <ImageIcon className="w-3.5 h-3.5 text-accent-2 flex-shrink-0" strokeWidth={1.75} />;
+  }
+  if (cat === 'audio') {
+    return <FileAudio className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />;
+  }
+  if (cat === 'video') {
+    return <FileVideo className="w-3.5 h-3.5 text-info flex-shrink-0" strokeWidth={1.75} />;
+  }
   const lang = getFileLanguageFromName(fileName);
   switch (lang) {
     case 'html':
@@ -197,6 +238,11 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
   onOpenZipImport,
   getReferenceCount,
   issueCountsByFileId,
+  missingLocalAssetIds,
+  projectId,
+  onQuickInsertMedia,
+  onOpenInsertMediaModal,
+  onCopyMediaPath,
   onNoticeToast,
   onImportFiles,
   onResetSample,
@@ -205,8 +251,22 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
   isExportingZip = false,
   isCollabMode = false,
   currentUserId = '',
+  canUseCloudStorage,
   className = '',
 }) => {
+  const { isDriveConnected, currentUser } = useAuth();
+  const cloudUploads = useCloudUploads();
+  const uploadByAssetId = useMemo(() => {
+    const map: Record<string, (typeof cloudUploads)[number]> = {};
+    for (const t of cloudUploads) {
+      map[t.assetId] = t;
+      if (t.pendingAssetId) map[t.pendingAssetId] = t;
+    }
+    return map;
+  }, [cloudUploads]);
+  const isCloudUploadEnabled =
+    canUseCloudStorage ??
+    Boolean(isDriveConnected && projectId && isCloudStorageAvailable());
   const onlineUsers = useCollabOnlineUsers();
   const presenceUsersByFileId = useMemo(() => {
     if (!isCollabMode || onlineUsers.length === 0) return {};
@@ -231,11 +291,17 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
     id: string;
     name: string;
     itemCount: number;
+    driveFileCount: number;
   } | null>(null);
   const [pendingDeleteFileRef, setPendingDeleteFileRef] = useState<{
     id: string;
     name: string;
     refCount: number;
+    isDriveFile: boolean;
+  } | null>(null);
+  const [pendingDeleteDriveFile, setPendingDeleteDriveFile] = useState<{
+    id: string;
+    name: string;
   } | null>(null);
 
   const [isSelectMode, setIsSelectMode] = useState(false);
@@ -244,6 +310,7 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
     ids: string[];
     totalCount: number;
     includesFolder: boolean;
+    driveFileCount: number;
   } | null>(null);
 
   const [contextMenu, setContextMenu] = useState<{
@@ -549,18 +616,27 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
     setContextMenu(null);
     if (node.type === 'folder') {
       const descendants = getFolderDescendantIds(nodes, node.id);
+      const driveFileCount = descendants.filter((id) =>
+        isGDriveRealAssetId(nodes[id]?.assetId)
+      ).length;
       if (descendants.length > 0) {
         setPendingDeleteFolder({
           id: node.id,
           name: node.name,
           itemCount: descendants.length,
+          driveFileCount,
         });
         return;
       }
-    } else if (getReferenceCount) {
-      const refCount = getReferenceCount(node.id);
+    } else {
+      const isDriveFile = isGDriveRealAssetId(node.assetId);
+      const refCount = getReferenceCount ? getReferenceCount(node.id) : 0;
       if (refCount > 0) {
-        setPendingDeleteFileRef({ id: node.id, name: node.name, refCount });
+        setPendingDeleteFileRef({ id: node.id, name: node.name, refCount, isDriveFile });
+        return;
+      }
+      if (isDriveFile) {
+        setPendingDeleteDriveFile({ id: node.id, name: node.name });
         return;
       }
     }
@@ -606,10 +682,17 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
         }
       }
     }
+    let driveFileCount = 0;
+    for (const id of expandedRemoval) {
+      if (isGDriveRealAssetId(nodes[id]?.assetId)) {
+        driveFileCount += 1;
+      }
+    }
     setPendingBatchDelete({
       ids: selectedIdList,
       totalCount: expandedRemoval.size,
       includesFolder,
+      driveFileCount,
     });
   };
 
@@ -633,6 +716,42 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
 
     const imported: ImportedVfsFileItem[] = [];
     const warnings: string[] = [];
+    const cloudThreshold = getCloudBinaryThresholdBytes(isCollabMode);
+    let localSavedCount = 0;
+
+    const saveLargeBinaryLocally = async (
+      file: File,
+      kind: ProjectFileKind,
+      mime: string,
+      rel?: string
+    ): Promise<boolean> => {
+      const localId = generateLocalAssetId();
+      const saveRes = await saveLocalMediaBlob(localId, file, {
+        name: file.name,
+        mime,
+        projectId,
+      });
+      if (!saveRes.ok) {
+        warnings.push(saveRes.error || `Không thể lưu cục bộ tệp ${file.name}.`);
+        return false;
+      }
+      if (saveRes.persistedIn === 'memory') {
+        warnings.push(`"${file.name}" chỉ lưu tạm trong phiên (trình duyệt hạn chế IndexedDB).`);
+      }
+      imported.push({
+        name: file.name,
+        content: '',
+        data: '',
+        assetId: localId,
+        kind,
+        mime,
+        size: file.size,
+        relativePath: rel,
+      });
+      localSavedCount += 1;
+      return true;
+    };
+
     for (const file of filesArray) {
       if (file.name.toLowerCase().endsWith('.zip')) {
         if (onOpenZipImport) {
@@ -647,15 +766,29 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
         continue;
       }
       const cls = classifyFileByName(file.name);
+      const effectiveMime = file.type || cls.mime;
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || undefined;
       if (cls.kind === 'image') {
-        const imgRes = await validateAndCompressImageFile(file);
-        if (!imgRes.ok) {
-          warnings.push(imgRes.error || `Không thể nén ảnh ${file.name}`);
+        if (isCloudUploadEnabled) {
+          imported.push({
+            name: file.name,
+            content: '',
+            data: '',
+            kind: 'image',
+            mime: effectiveMime,
+            size: file.size,
+            relativePath: rel,
+            blob: file,
+          });
           continue;
         }
-        if (!imgRes.data) {
-          warnings.push(`Không thể nén ảnh ${file.name}`);
+        if (file.size > cloudThreshold) {
+          await saveLargeBinaryLocally(file, 'image', effectiveMime, rel);
+          continue;
+        }
+        const imgRes = await validateAndCompressImageFile(file);
+        if (!imgRes.ok || !imgRes.data || (imgRes.size ?? 0) > cloudThreshold) {
+          await saveLargeBinaryLocally(file, 'image', effectiveMime, rel);
           continue;
         }
         imported.push({
@@ -663,18 +796,50 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
           content: '',
           data: imgRes.data,
           kind: 'image',
-          mime: imgRes.mime || cls.mime,
+          mime: imgRes.mime || effectiveMime,
           size: imgRes.size,
           relativePath: rel,
         });
         continue;
       }
+      if (cls.kind === 'font' || cls.kind === 'other') {
+        if (isCloudUploadEnabled) {
+          imported.push({
+            name: file.name,
+            content: '',
+            data: '',
+            kind: cls.kind,
+            mime: effectiveMime,
+            size: file.size,
+            relativePath: rel,
+            blob: file,
+          });
+          continue;
+        }
+        if (file.size > cloudThreshold) {
+          await saveLargeBinaryLocally(file, cls.kind, effectiveMime, rel);
+          continue;
+        }
+      }
       try {
         const buf = await file.arrayBuffer();
         const bytes = new Uint8Array(buf);
         if (cls.kind === 'font' || cls.kind === 'other' || isLikelyBinaryBytes(bytes)) {
-          if (bytes.byteLength > 700 * 1024) {
-            warnings.push(`Tệp nhị phân "${file.name}" vượt quá giới hạn 700 KB.`);
+          if (isCloudUploadEnabled) {
+            imported.push({
+              name: file.name,
+              content: '',
+              data: '',
+              kind: cls.kind === 'text' ? 'other' : cls.kind,
+              mime: effectiveMime,
+              size: file.size,
+              relativePath: rel,
+              blob: file,
+            });
+            continue;
+          }
+          if (bytes.byteLength > cloudThreshold) {
+            await saveLargeBinaryLocally(file, cls.kind === 'text' ? 'other' : cls.kind, effectiveMime, rel);
             continue;
           }
           imported.push({
@@ -682,7 +847,7 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
             content: '',
             data: arrayBufferToBase64(buf),
             kind: cls.kind === 'text' ? 'other' : cls.kind,
-            mime: cls.mime,
+            mime: effectiveMime,
             size: bytes.byteLength,
             relativePath: rel,
           });
@@ -704,6 +869,12 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
       } catch {
         warnings.push(`Không thể đọc tệp ${file.name}`);
       }
+    }
+    if (localSavedCount > 0 && onNoticeToast) {
+      onNoticeToast(
+        `Đã lưu cục bộ ${localSavedCount} tệp dung lượng lớn trên thiết bị này (không giới hạn kích thước).`,
+        'info'
+      );
     }
     if (warnings.length > 0 && onNoticeToast) {
       onNoticeToast(warnings.join(' · '), 'warning');
@@ -733,13 +904,36 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
   }, [moveModalNodeId, nodes]);
 
   const handleDragStart = (e: React.DragEvent, nodeId: string) => {
-    if (!canModifyTree || isSelectMode) {
+    if (isSelectMode) {
+      e.preventDefault();
+      return;
+    }
+    const node = nodes[nodeId];
+    if (!node) {
+      e.preventDefault();
+      return;
+    }
+    const insertable = isInsertableMediaFile(node);
+    if (!canModifyTree && !insertable) {
       e.preventDefault();
       return;
     }
     setDraggingNodeId(nodeId);
-    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.effectAllowed = insertable ? 'copyMove' : 'move';
     e.dataTransfer.setData('text/plain', nodeId);
+    if (insertable) {
+      const nodePath = getNodePath(nodes, nodeId);
+      e.dataTransfer.setData(
+        MEDIA_DRAG_MIME,
+        JSON.stringify({
+          id: nodeId,
+          path: nodePath,
+          name: node.name,
+          mime: node.mime || '',
+          kind: node.kind || 'other',
+        })
+      );
+    }
   };
 
   const handleDropOnTarget = (e: React.DragEvent, targetFolderId: string | null) => {
@@ -946,7 +1140,7 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
           return (
             <div key={node.id}>
               <div
-                draggable={canModifyTree && !isSelectMode}
+                draggable={(canModifyTree || isInsertableMediaFile(node)) && !isSelectMode}
                 onDragStart={(e) => handleDragStart(e, node.id)}
                 onDragEnd={() => {
                   setDraggingNodeId(null);
@@ -1039,15 +1233,68 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
                   ) : (
                     <>
                       <span className="w-3.5 flex-shrink-0" />
-                      <FileTypeIcon fileName={node.name} />
+                      <FileTypeIcon fileName={node.name} mime={node.mime} />
                     </>
                   )}
                   <span className="truncate">{node.name}</span>
-                  {!isFolder && node.kind && node.kind !== 'text' && typeof node.size === 'number' && node.size > 0 && (
-                    <span className="ml-auto pl-1 text-[9px] font-mono text-muted flex-shrink-0">
-                      {formatBytesVi(node.size)}
-                    </span>
-                  )}
+                  {!isFolder && (() => {
+                    const uploadTask = node.assetId ? uploadByAssetId[node.assetId] : undefined;
+                    if (uploadTask && (uploadTask.status === 'uploading' || uploadTask.status === 'paused')) {
+                      return (
+                        <span
+                          className="ml-auto pl-1 text-[9px] font-medium text-accent tabular-nums flex-shrink-0"
+                          title={`Đang tải lên đám mây: ${uploadTask.progress}%`}
+                        >
+                          {uploadTask.status === 'paused' ? `Tạm dừng ${uploadTask.progress}%` : `Đang tải ${uploadTask.progress}%`}
+                        </span>
+                      );
+                    }
+                    if (uploadTask && uploadTask.status === 'error') {
+                      return (
+                        <span
+                          className="ml-auto pl-1 text-[9px] font-medium text-warning flex-shrink-0"
+                          title={uploadTask.error || 'Tải lên đám mây thất bại — bấm để thử lại'}
+                        >
+                          Lỗi tải
+                        </span>
+                      );
+                    }
+                    if (isCloudAssetId(node.assetId)) {
+                      return (
+                        <span
+                          className="ml-auto pl-1 text-[9px] font-medium text-muted flex-shrink-0"
+                          title="Đã lưu trên Google Drive — đồng bộ xuyên thiết bị"
+                        >
+                          Drive
+                        </span>
+                      );
+                    }
+                    if (isLocalAssetId(node.assetId)) {
+                      const isMissing = Boolean(node.assetId && missingLocalAssetIds?.has(node.assetId));
+                      return (
+                        <span
+                          className={`ml-auto pl-1 text-[9px] font-medium flex-shrink-0 ${
+                            isMissing ? 'text-warning' : 'text-muted'
+                          }`}
+                          title={
+                            isMissing
+                              ? 'Chưa có tệp gốc trên thiết bị này — mở để chọn lại'
+                              : 'Lưu cục bộ trên thiết bị này'
+                          }
+                        >
+                          {isMissing ? 'Thiếu tệp' : 'Trên máy'}
+                        </span>
+                      );
+                    }
+                    if (node.kind && node.kind !== 'text' && typeof node.size === 'number' && node.size > 0) {
+                      return (
+                        <span className="ml-auto pl-1 text-[9px] font-mono text-muted flex-shrink-0">
+                          {formatBytesVi(node.size)}
+                        </span>
+                      );
+                    }
+                    return null;
+                  })()}
                   {!isFolder && issueCountsByFileId && (issueCountsByFileId[node.id] ?? 0) > 0 && (
                     <span
                       className="ml-1 px-1 py-0.2 rounded-full bg-warning-soft text-warning border border-warning/40 text-[9px] font-bold tabular-nums flex-shrink-0"
@@ -1163,7 +1410,7 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
           ref={fileUploadInputRef}
           type="file"
           multiple
-          accept=".html,.htm,.css,.js,.mjs,.cjs,.json,.svg,.md,.txt,.xml,.png,.jpg,.jpeg,.webp,.gif,.ico,.woff,.woff2,.ttf,.otf,.mp3,.wav,.ogg,.mp4,.webm"
+          accept=".html,.htm,.css,.js,.mjs,.cjs,.json,.svg,.md,.txt,.xml,.png,.jpg,.jpeg,.webp,.gif,.avif,.bmp,.ico,.woff,.woff2,.ttf,.otf,.mp3,.wav,.ogg,.m4a,.aac,.flac,.opus,.mp4,.webm,.mov,.m4v,.mkv"
           className="hidden"
           onChange={(e) => {
             if (e.target.files && e.target.files.length > 0) {
@@ -1239,24 +1486,24 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
           ) : (
             <>
               {canModifyTree && (
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   <button
                     type="button"
                     onClick={() => startCreate(null, 'file')}
                     title="Tạo tệp mới (hỗ trợ cả đường dẫn như pages/about.html)"
-                    className="flex-1 min-w-0 px-1.5 py-1 rounded-[var(--radius-xs)] bg-accent-soft hover:bg-accent hover:text-accent-on text-accent border border-[var(--accent-base)]/30 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    className="flex-1 min-w-[72px] px-2 py-1 rounded-[var(--radius-xs)] bg-accent-soft hover:bg-accent hover:text-accent-on text-accent border border-[var(--accent-base)]/30 text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
                   >
                     <FilePlus className="w-3 h-3 flex-shrink-0" strokeWidth={2} />
-                    <span className="truncate">+ Tệp</span>
+                    <span>+ Tệp</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => startCreate(null, 'folder')}
                     title="Tạo thư mục mới"
-                    className="flex-1 min-w-0 px-1.5 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    className="flex-1 min-w-[82px] px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
                   >
                     <FolderPlus className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
-                    <span className="truncate">Thư mục</span>
+                    <span>Thư mục</span>
                   </button>
                   {onImportFiles && (
                     <button
@@ -1264,46 +1511,46 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
                       onClick={() => openFilePicker(null)}
                       title="Thêm tệp có sẵn từ máy tính vào dự án"
                       aria-label="Tải tệp từ máy tính"
-                      className="px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors flex-shrink-0"
+                      className="px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors flex-shrink-0 whitespace-nowrap"
                     >
                       <Upload className="w-3 h-3 flex-shrink-0" strokeWidth={1.75} />
-                      <span className="hidden lg:inline">Tải tệp</span>
+                      <span>Tải tệp</span>
                     </button>
                   )}
                 </div>
               )}
 
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
                   onClick={onExportZip}
                   disabled={isExportingZip}
-                  className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors disabled:opacity-50"
+                  className="flex-1 min-w-[84px] px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap"
                   title="Tải xuống toàn bộ thư mục và tệp dưới dạng .zip"
                 >
                   <FolderArchive className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
-                  <span className="truncate">Xuất ZIP</span>
+                  <span>Xuất ZIP</span>
                 </button>
                 {canModifyTree && onOpenZipImport && (
                   <button
                     type="button"
                     onClick={onOpenZipImport}
-                    className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    className="flex-1 min-w-[84px] px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
                     title="Nhập tệp dự án từ kho lưu trữ .zip"
                   >
                     <Upload className="w-3 h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
-                    <span className="truncate">Nhập ZIP</span>
+                    <span>Nhập ZIP</span>
                   </button>
                 )}
                 {canModifyTree && !onOpenZipImport && (
                   <button
                     type="button"
                     onClick={onResetSample}
-                    className="flex-1 min-w-0 px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                    className="flex-1 min-w-[92px] px-2 py-1 rounded-[var(--radius-xs)] bg-panel hover:bg-elevated border border-default text-[11px] font-medium text-secondary hover:text-primary flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
                     title="Tạo lại cấu trúc mẫu (index.html, css/style.css, js/main.js)"
                   >
                     <RotateCcw className="w-3 h-3 flex-shrink-0" strokeWidth={1.75} />
-                    <span className="truncate">Dự án mẫu</span>
+                    <span>Dự án mẫu</span>
                   </button>
                 )}
               </div>
@@ -1437,6 +1684,24 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
         )}
       </div>
 
+      {/* Google Drive quick connect banner (only when disconnected & user can edit) */}
+      {!isCollabVirtualMode && canModifyTree && currentUser && !isDriveConnected && (
+        <div className="border-t border-subtle bg-elevated/70 px-2 py-1.5 flex items-center justify-between gap-2 flex-shrink-0">
+          <span className="text-[10px] text-secondary leading-tight truncate" title="Lưu ảnh, video, GIF và âm thanh lên Google Drive miễn phí 15 GB">
+            Lưu media miễn phí 15 GB
+          </span>
+          <GoogleDriveConnectButton
+            compact
+            label="Kết nối Drive"
+            onConnected={() => onNoticeToast?.('Đã kết nối Google Drive! Tệp media mới sẽ tự động lưu lên Drive.', 'info')}
+            onError={(msg) => onNoticeToast?.(msg, 'warning')}
+          />
+        </div>
+      )}
+
+      {/* Resumable Cloud Upload Progress Tray */}
+      <CloudUploadTray compact />
+
       {/* Right-click Context Menu */}
       {contextMenu && canModifyTree && (
         <div
@@ -1495,6 +1760,50 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
           )}
           {contextTargetNode && (
             <>
+              {contextTargetNode.type === 'file' && isInsertableMediaFile(contextTargetNode) && (
+                <>
+                  <div className="my-1 border-t border-subtle" />
+                  {onQuickInsertMedia && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onQuickInsertMedia(contextTargetNode, getNodePath(nodes, contextTargetNode.id));
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-accent hover:bg-accent-soft cursor-pointer font-medium"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Chèn vào code</span>
+                    </button>
+                  )}
+                  {onOpenInsertMediaModal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenInsertMediaModal(contextTargetNode, getNodePath(nodes, contextTargetNode.id));
+                        setContextMenu(null);
+                      }}
+                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-secondary" />
+                      <span>Tùy chỉnh &amp; chèn</span>
+                    </button>
+                  )}
+                </>
+              )}
+              {contextTargetNode.type === 'file' && onCopyMediaPath && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCopyMediaPath(getNodePath(nodes, contextTargetNode.id));
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 hover:bg-[var(--border-subtle)] cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-secondary" />
+                  <span>Sao chép đường dẫn</span>
+                </button>
+              )}
               <div className="my-1 border-t border-subtle" />
               <button
                 type="button"
@@ -1605,8 +1914,12 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
       <ConfirmModal
         isOpen={Boolean(pendingDeleteFolder)}
         title={`Xóa thư mục "${pendingDeleteFolder?.name || ''}"?`}
-        message={`Thư mục này đang chứa ${pendingDeleteFolder?.itemCount || 0} tệp/thư mục con. Xóa thư mục sẽ xóa toàn bộ nội dung bên trong và không thể hoàn tác.`}
-        confirmText="Xóa thư mục"
+        message={
+          pendingDeleteFolder && pendingDeleteFolder.driveFileCount > 0
+            ? `Thư mục này đang chứa ${pendingDeleteFolder.itemCount} mục (trong đó có ${pendingDeleteFolder.driveFileCount} tệp trên Google Drive). Thao tác sẽ xóa cả trên dự án và trên Google Drive và không thể hoàn tác.`
+            : `Thư mục này đang chứa ${pendingDeleteFolder?.itemCount || 0} tệp/thư mục con. Xóa thư mục sẽ xóa toàn bộ nội dung bên trong và không thể hoàn tác.`
+        }
+        confirmText={pendingDeleteFolder?.driveFileCount ? 'Xóa khỏi dự án & Drive' : 'Xóa thư mục'}
         cancelText="Hủy bỏ"
         isDangerous={true}
         onConfirm={() => {
@@ -1622,8 +1935,12 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
       <ConfirmModal
         isOpen={Boolean(pendingDeleteFileRef)}
         title={`Xóa tệp "${pendingDeleteFileRef?.name || ''}"?`}
-        message={`Tệp này đang được ${pendingDeleteFileRef?.refCount || 0} tệp khác tham chiếu. Xóa tệp có thể làm hỏng liên kết trong dự án.`}
-        confirmText="Vẫn xóa"
+        message={
+          pendingDeleteFileRef?.isDriveFile
+            ? `Tệp Google Drive này đang được ${pendingDeleteFileRef.refCount} tệp khác tham chiếu. Xóa sẽ gỡ tệp khỏi dự án và xóa bản gốc trên Google Drive.`
+            : `Tệp này đang được ${pendingDeleteFileRef?.refCount || 0} tệp khác tham chiếu. Xóa tệp có thể làm hỏng liên kết trong dự án.`
+        }
+        confirmText={pendingDeleteFileRef?.isDriveFile ? 'Xóa khỏi dự án & Drive' : 'Vẫn xóa'}
         cancelText="Hủy bỏ"
         isDangerous={true}
         onConfirm={() => {
@@ -1635,16 +1952,41 @@ const FileExplorerInner: React.FC<FileExplorerProps> = ({
         onCancel={() => setPendingDeleteFileRef(null)}
       />
 
+      {/* Confirm deleting a single Google Drive file */}
+      <ConfirmModal
+        isOpen={Boolean(pendingDeleteDriveFile)}
+        title={`Xóa "${pendingDeleteDriveFile?.name || ''}" khỏi Google Drive?`}
+        message={`Tệp "${pendingDeleteDriveFile?.name || ''}" đang được lưu trên Google Drive. Xác nhận sẽ xóa tệp khỏi dự án và xóa bản gốc trong thư mục CoderLive Media trên Google Drive của bạn.`}
+        confirmText="Xóa khỏi dự án & Drive"
+        cancelText="Hủy bỏ"
+        isDangerous={true}
+        onConfirm={() => {
+          if (pendingDeleteDriveFile) {
+            performDeleteIds([pendingDeleteDriveFile.id]);
+          }
+          setPendingDeleteDriveFile(null);
+        }}
+        onCancel={() => setPendingDeleteDriveFile(null)}
+      />
+
       {/* Confirm batch delete */}
       <ConfirmModal
         isOpen={Boolean(pendingBatchDelete)}
         title={`Xóa ${pendingBatchDelete?.ids.length || 0} mục đã chọn?`}
         message={
-          pendingBatchDelete?.includesFolder
-            ? `Tổng cộng ${pendingBatchDelete.totalCount} tệp/thư mục (bao gồm mục con trong thư mục đã chọn) sẽ bị xóa khỏi dự án.`
-            : `${pendingBatchDelete?.totalCount || 0} tệp đã chọn sẽ bị xóa khỏi dự án.`
+          pendingBatchDelete
+            ? `${
+                pendingBatchDelete.includesFolder
+                  ? `Tổng cộng ${pendingBatchDelete.totalCount} tệp/thư mục (bao gồm mục con)`
+                  : `${pendingBatchDelete.totalCount} tệp đã chọn`
+              } sẽ bị xóa khỏi dự án${
+                pendingBatchDelete.driveFileCount > 0
+                  ? ` và xóa ${pendingBatchDelete.driveFileCount} tệp gốc trên Google Drive.`
+                  : '.'
+              }`
+            : ''
         }
-        confirmText="Xóa đã chọn"
+        confirmText={pendingBatchDelete?.driveFileCount ? 'Xóa khỏi dự án & Drive' : 'Xóa đã chọn'}
         cancelText="Hủy bỏ"
         isDangerous={true}
         onConfirm={() => {

@@ -52,10 +52,10 @@
         "kind": { "type": "string", "enum": ["text", "image", "font", "other"] },
         "mime": { "type": "string", "maxLength": 120 },
         "content": { "type": "string", "maxLength": 524288 },
-        "data": { "type": "string", "maxLength": 960000 },
-        "size": { "type": "integer" },
+        "data": { "type": "string", "maxLength": 960000, "description": "Base64 nhỏ, URL HTTPS legacy (cho assetId cloud_*), hoặc rỗng (cho assetId gdrive_* / local_*)" },
+        "size": { "type": "integer", "description": "Dung lượng gốc của tệp (bytes)" },
         "updatedAt": { "type": "integer" },
-        "assetId": { "type": "string", "maxLength": 128 }
+        "assetId": { "type": "string", "maxLength": 128, "description": "Định danh tài nguyên media (gdrive_* cho Google Drive, cloud_* legacy, local_* cho bản lưu cục bộ)" }
       },
       "required": ["id", "path", "kind", "mime", "size", "updatedAt"]
     },

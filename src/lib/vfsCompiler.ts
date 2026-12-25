@@ -35,6 +35,7 @@ export function compileVirtualProjectPreview(
   options?: {
     fallbackInjectLegacyStyleAndScript?: boolean;
     inspectorColors?: InspectorThemeColors;
+    assetUrlMap?: Record<string, string>;
   }
 ): CompiledVfsPreviewResult {
   const emptySourceMap: PreviewSourceMap = {
@@ -106,6 +107,7 @@ export function compileVirtualProjectPreview(
     autoLink,
     channelToken,
     inspectorColors: options?.inspectorColors,
+    assetUrlMap: options?.assetUrlMap,
   });
 
   const missingReferences: VfsMissingReference[] = resolved.problems

@@ -17,9 +17,13 @@ export interface ZipImportSkippedItem {
   reason: string;
 }
 
+export interface ZipImportedFile extends ProjectFile {
+  blob?: Blob;
+}
+
 export interface ZipImportResult {
   ok: boolean;
-  files: ProjectFile[];
+  files: ZipImportedFile[];
   skipped: ZipImportSkippedItem[];
   totalBytes: number;
   error?: string;
@@ -134,7 +138,7 @@ export async function parseAndValidateZipBuffer(
 
   const commonPrefix = stripCommonSingleRootFolder(rawEntries.map((r) => r.rawPath));
   const acceptedPaths = new Set<string>((options?.existingPaths || []).map((p) => p.toLowerCase()));
-  const files: ProjectFile[] = [];
+  const files: ZipImportedFile[] = [];
   let totalUncompressed = 0;
 
   for (const { rawPath, entry } of rawEntries) {
@@ -179,17 +183,21 @@ export async function parseAndValidateZipBuffer(
     const bytes = await entry.async('uint8array');
     totalUncompressed += bytes.byteLength;
 
-    if (totalUncompressed > PROJECT_LIMITS.ZIP_MAX_UNCOMPRESSED_BYTES) {
+    if (
+      cls.kind === 'text' &&
+      totalUncompressed > PROJECT_LIMITS.ZIP_MAX_UNCOMPRESSED_BYTES
+    ) {
       return {
         ok: false,
         files: [],
         skipped,
         totalBytes: totalUncompressed,
-        error: 'Tổng dung lượng giải nén vượt quá giới hạn an toàn 15 MB.',
+        error: 'Tổng dung lượng tệp văn bản giải nén vượt quá giới hạn an toàn 15 MB.',
       };
     }
 
     if (
+      cls.kind === 'text' &&
       rawCompressedSize > 0 &&
       totalUncompressed > 512 * 1024 &&
       totalUncompressed / rawCompressedSize > PROJECT_LIMITS.ZIP_MAX_COMPRESSION_RATIO
@@ -235,10 +243,18 @@ export async function parseAndValidateZipBuffer(
         ? PROJECT_LIMITS.MAX_TEAM_BINARY_BYTES
         : PROJECT_LIMITS.MAX_BINARY_BYTES;
       if (bytes.byteLength > perFileLimit) {
-        skipped.push({
-          path: cleanPath,
-          reason: `Tệp nhị phân quá lớn (${formatBytesVi(bytes.byteLength)} > ${formatBytesVi(perFileLimit)})`,
+        // Large media stored as local Blob via assetId (populated by caller via localMediaStorage)
+        files.push({
+          id: `file_zip_${Date.now().toString(36)}_${files.length}_${Math.random().toString(36).slice(2, 6)}`,
+          path: pathCheck.path,
+          kind: cls.kind,
+          mime: cls.mime,
+          data: '',
+          size: bytes.byteLength,
+          updatedAt: Date.now(),
+          blob: new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: cls.mime }),
         });
+        acceptedPaths.add(pathCheck.path.toLowerCase());
         continue;
       }
       files.push({

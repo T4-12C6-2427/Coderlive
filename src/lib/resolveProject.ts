@@ -58,7 +58,8 @@ export interface ProjectProblem {
     | 'unsupported-module'
     | 'asset-budget'
     | 'unused-file'
-    | 'unreachable-page';
+    | 'unreachable-page'
+    | 'missing-local-asset';
   rawRef?: string;
   suggestion?: string;
   suggestedPath?: string;
@@ -73,6 +74,8 @@ export interface ResolveProjectInput {
   inspectorColors?: InspectorThemeColors;
   /** Cho phép tắt runtime/inspector script khi xuất một tệp HTML duy nhất */
   standaloneSingleHtml?: boolean;
+  /** Bản đồ đường dẫn tệp -> Blob ObjectURL (cho media dung lượng lớn lưu cục bộ trên IndexedDB) */
+  assetUrlMap?: Record<string, string>;
 }
 
 export interface ResolveProjectOutput {
@@ -151,6 +154,26 @@ function escapeAttr(val: string): string {
     .replace(/>/g, '&gt;');
 }
 
+function isLocalOnlyAssetId(assetId?: string): boolean {
+  return Boolean(assetId && assetId.startsWith('local_'));
+}
+
+function isCloudAssetIdLike(assetId?: string): boolean {
+  return Boolean(assetId && (assetId.startsWith('cloud_') || assetId.startsWith('gdrive_')));
+}
+
+function isGDriveAssetIdLike(assetId?: string): boolean {
+  return Boolean(assetId && assetId.startsWith('gdrive_'));
+}
+
+function isHttpsCloudUrl(val?: string | null): boolean {
+  if (!val) return false;
+  return (
+    val.startsWith('https://firebasestorage.googleapis.com/') ||
+    val.startsWith('https://storage.googleapis.com/')
+  );
+}
+
 function fileToDataUrl(file: ProjectFile): string | null {
   if (file.kind === 'text') {
     const ext = getExtensionLower(file.path);
@@ -158,7 +181,29 @@ function fileToDataUrl(file: ProjectFile): string | null {
     return buildDataUrl(mime, file.content ?? '', false);
   }
   if (!file.data) return null;
+  // Tệp lưu trên Firebase Cloud Storage lưu URL HTTPS trực tiếp trong `data`, tuyệt đối không bọc base64
+  if (isCloudAssetIdLike(file.assetId) && isHttpsCloudUrl(file.data)) {
+    return file.data;
+  }
   return buildDataUrl(file.mime || 'application/octet-stream', file.data, true);
+}
+
+function resolveFilePreviewUrl(
+  file: ProjectFile,
+  assetUrlMap: Record<string, string> | undefined,
+  standaloneSingleHtml: boolean
+): string | null {
+  if (!standaloneSingleHtml && assetUrlMap) {
+    const mapped = assetUrlMap[file.path] || assetUrlMap[file.path.toLowerCase()];
+    if (mapped) return mapped;
+  }
+  if (isCloudAssetIdLike(file.assetId)) {
+    return isHttpsCloudUrl(file.data) ? file.data || null : null;
+  }
+  if (standaloneSingleHtml && isLocalOnlyAssetId(file.assetId) && !file.data) {
+    return null;
+  }
+  return fileToDataUrl(file);
 }
 
 function findFileExact(byPath: Map<string, ProjectFile>, targetPath: string): ProjectFile | undefined {
@@ -241,6 +286,8 @@ function buildCssTransformer(ctx: {
   problems: ProjectProblem[];
   referencedAssets: Set<string>;
   cssCache: Map<string, string>;
+  assetUrlMap?: Record<string, string>;
+  standaloneSingleHtml: boolean;
 }) {
   const resolveFileWithDiagnostic = (
     fromPath: string,
@@ -324,11 +371,28 @@ function buildCssTransformer(ctx: {
         const loc = getLineColAtOffset(cssContent, offset);
         const target = resolveFileWithDiagnostic(cssFilePath, trimmed, 'css-url', loc.line, loc.col);
         if (!target) return fullMatch;
-        const dataUrl = fileToDataUrl(target);
-        if (!dataUrl) return fullMatch;
+        const resolvedUrl = resolveFilePreviewUrl(target, ctx.assetUrlMap, ctx.standaloneSingleHtml);
+        if (!resolvedUrl) {
+          if ((isLocalOnlyAssetId(target.assetId) || isGDriveAssetIdLike(target.assetId)) && !ctx.standaloneSingleHtml) {
+            ctx.problems.push({
+              id: `missing-local-${cssFilePath}-${loc.line}-${target.path}`,
+              severity: 'info',
+              filePath: cssFilePath,
+              line: loc.line,
+              col: loc.col,
+              ruleId: 'missing-local-asset',
+              rawRef: trimmed,
+              targetPath: target.path,
+              message: isGDriveAssetIdLike(target.assetId)
+                ? `Tệp Google Drive "${target.path}" chưa được tải về máy này. Kết nối Google Drive để xem trước.`
+                : `Tệp media cục bộ "${target.path}" chưa có trên thiết bị này. Mở tệp trong Cây tệp để chọn lại tệp gốc.`,
+            });
+          }
+          return fullMatch;
+        }
         ctx.referencedAssets.add(target.path);
         const q = quote || '"';
-        return `url(${q}${dataUrl}${q})`;
+        return `url(${q}${resolvedUrl}${q})`;
       }
     );
   };
@@ -400,7 +464,7 @@ function buildCssTransformer(ctx: {
  */
 function buildVirtualRuntimeShim(
   currentHtmlPath: string,
-  virtualAssets: Record<string, { dataUrl: string; mime: string; isText: boolean; textContent?: string }>
+  virtualAssets: Record<string, { dataUrl?: string; url?: string; mime: string; isText: boolean; textContent?: string }>
 ): string {
   const manifestJson = JSON.stringify(virtualAssets).replace(/<\/script/gi, '<\\/script');
   const currentPathJson = JSON.stringify(currentHtmlPath);
@@ -450,7 +514,7 @@ function buildVirtualRuntimeShim(
   }
   function mapDomUrl(raw) {
     var found = lookupAsset(raw);
-    if (found && found.entry) return found.entry.dataUrl;
+    if (found && found.entry) return found.entry.url || found.entry.dataUrl || raw;
     return raw;
   }
 
@@ -467,9 +531,12 @@ function buildVirtualRuntimeShim(
           headers: { 'Content-Type': 'text/plain;charset=utf-8' }
         }));
       }
+      if (found.entry.url) {
+        return origFetch ? origFetch(found.entry.url, init) : Promise.reject(new Error('fetch không khả dụng'));
+      }
       var body = found.entry.isText
         ? (found.entry.textContent || '')
-        : decodeBase64ToBytes(found.entry.dataUrl);
+        : decodeBase64ToBytes(found.entry.dataUrl || '');
       return Promise.resolve(new Response(body, {
         status: 200,
         statusText: 'OK',
@@ -514,24 +581,31 @@ function buildVirtualRuntimeShim(
     };
   }
 
-  // Dynamic img.src & Element.setAttribute('src' | 'href')
-  if (typeof HTMLImageElement !== 'undefined') {
-    var imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
-    if (imgSrcDesc && imgSrcDesc.set) {
-      Object.defineProperty(HTMLImageElement.prototype, 'src', {
+  // Dynamic img.src, audio.src, video.src, source.src & Element.setAttribute('src')
+  function patchSrcSetter(Proto) {
+    if (!Proto) return;
+    var desc = Object.getOwnPropertyDescriptor(Proto, 'src');
+    if (desc && desc.set) {
+      Object.defineProperty(Proto, 'src', {
         configurable: true,
-        enumerable: imgSrcDesc.enumerable,
-        get: imgSrcDesc.get,
+        enumerable: desc.enumerable,
+        get: desc.get,
         set: function(val) {
-          return imgSrcDesc.set.call(this, mapDomUrl(val));
+          return desc.set.call(this, mapDomUrl(val));
         }
       });
     }
   }
+  if (typeof HTMLImageElement !== 'undefined') patchSrcSetter(HTMLImageElement.prototype);
+  if (typeof HTMLMediaElement !== 'undefined') patchSrcSetter(HTMLMediaElement.prototype);
+  if (typeof HTMLSourceElement !== 'undefined') patchSrcSetter(HTMLSourceElement.prototype);
   var origSetAttr = Element.prototype.setAttribute;
   Element.prototype.setAttribute = function(name, value) {
     var lower = String(name || '').toLowerCase();
     if (lower === 'src' && (this.tagName === 'IMG' || this.tagName === 'SOURCE' || this.tagName === 'AUDIO' || this.tagName === 'VIDEO')) {
+      return origSetAttr.call(this, name, mapDomUrl(value));
+    }
+    if (lower === 'poster' && this.tagName === 'VIDEO') {
       return origSetAttr.call(this, name, mapDomUrl(value));
     }
     return origSetAttr.call(this, name, value);
@@ -579,6 +653,7 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
     channelToken = 'preview',
     inspectorColors,
     standaloneSingleHtml = false,
+    assetUrlMap,
   } = input;
 
   const emptySourceMap: PreviewSourceMap = {
@@ -636,6 +711,8 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
     problems,
     referencedAssets,
     cssCache: new Map<string, string>(),
+    assetUrlMap,
+    standaloneSingleHtml,
   });
 
   const rawHtml = htmlFile.content ?? '';
@@ -797,10 +874,10 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
         if (relTokens.includes('icon')) {
           const target = cssHelper.resolveFileWithDiagnostic(htmlFile.path, href, 'icon', loc.line, loc.col);
           if (target) {
-            const dataUrl = fileToDataUrl(target);
-            if (dataUrl) {
+            const resolvedUrl = resolveFilePreviewUrl(target, assetUrlMap, standaloneSingleHtml);
+            if (resolvedUrl) {
               referencedAssets.add(target.path);
-              outHtml += `<link${attrsText.replace(href, dataUrl)}>`;
+              outHtml += `<link${attrsText.replace(href, resolvedUrl)}>`;
               i = gtIdx + 1;
               continue;
             }
@@ -959,14 +1036,28 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
           const kind: ReferenceKind = tagName === 'img' || tagName === 'input' ? 'image' : 'media';
           const target = cssHelper.resolveFileWithDiagnostic(htmlFile.path, src, kind, loc.line, loc.col);
           if (target) {
-            const dataUrl = fileToDataUrl(target);
-            if (dataUrl) {
+            const resolvedUrl = resolveFilePreviewUrl(target, assetUrlMap, standaloneSingleHtml);
+            if (resolvedUrl) {
               referencedAssets.add(target.path);
               const escapedSrc = escapeRegex(src);
               fullTag = fullTag.replace(
                 new RegExp(`((?:^|\\s)src\\s*=\\s*)(?:"${escapedSrc}"|'${escapedSrc}'|${escapedSrc}(?=[\\s/>]))`, 'i'),
-                `$1"${dataUrl}"`
+                `$1"${resolvedUrl}"`
               );
+            } else if ((isLocalOnlyAssetId(target.assetId) || isGDriveAssetIdLike(target.assetId)) && !standaloneSingleHtml) {
+              problems.push({
+                id: `missing-local-${htmlFile.path}-${loc.line}-${target.path}`,
+                severity: 'info',
+                filePath: htmlFile.path,
+                line: loc.line,
+                col: loc.col,
+                ruleId: 'missing-local-asset',
+                rawRef: src,
+                targetPath: target.path,
+                message: isGDriveAssetIdLike(target.assetId)
+                  ? `Tệp Google Drive "${target.path}" chưa được tải về máy này. Kết nối Google Drive để xem trước.`
+                  : `Tệp media cục bộ "${target.path}" chưa có trên thiết bị này. Mở tệp trong Cây tệp để chọn lại tệp gốc.`,
+              });
             }
           }
         }
@@ -975,10 +1066,10 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
         if (poster && !/^(?:https?:|data:|blob:|\/\/)/i.test(poster)) {
           const target = cssHelper.resolveFileWithDiagnostic(htmlFile.path, poster, 'image', loc.line, loc.col);
           if (target) {
-            const dataUrl = fileToDataUrl(target);
-            if (dataUrl) {
+            const resolvedUrl = resolveFilePreviewUrl(target, assetUrlMap, standaloneSingleHtml);
+            if (resolvedUrl) {
               referencedAssets.add(target.path);
-              fullTag = fullTag.replace(poster, dataUrl);
+              fullTag = fullTag.replace(poster, resolvedUrl);
             }
           }
         }
@@ -995,10 +1086,10 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
               if (!rawUrl || /^(?:https?:|data:|blob:|\/\/)/i.test(rawUrl)) return trimmed;
               const target = cssHelper.resolveFileWithDiagnostic(htmlFile!.path, rawUrl, 'image', loc.line, loc.col);
               if (!target) return trimmed;
-              const dataUrl = fileToDataUrl(target);
-              if (!dataUrl) return trimmed;
+              const resolvedUrl = resolveFilePreviewUrl(target, assetUrlMap, standaloneSingleHtml);
+              if (!resolvedUrl) return trimmed;
               referencedAssets.add(target.path);
-              parts[0] = dataUrl;
+              parts[0] = resolvedUrl;
               return parts.join(' ');
             })
             .filter(Boolean)
@@ -1101,17 +1192,41 @@ export function resolveProject(input: ResolveProjectInput): ResolveProjectOutput
     }
   }
 
-  // Package only referenced/mentioned assets for virtual fetch/XHR/dynamic src (capped ~3 MB)
+  // Package only referenced/mentioned assets for virtual fetch/XHR/dynamic src
+  // Local IndexedDB Blob URLs are lightweight strings (~60B) and bypass the 3MB base64 budget.
   const candidates = findDynamicallyReferencedPaths(files, referencedAssets);
-  const virtualAssets: Record<string, { dataUrl: string; mime: string; isText: boolean; textContent?: string }> = {};
+  const virtualAssets: Record<string, { dataUrl?: string; url?: string; mime: string; isText: boolean; textContent?: string }> = {};
   let includedBytes = 0;
   const includedAssets: string[] = [];
 
   for (const path of candidates) {
     const f = byPath.get(path);
     if (!f) continue;
-    // Skip HTML/CSS/JS source files unless explicitly fetched by non-HTML or JSON/data
     if (/\.html?$/i.test(f.path)) continue;
+
+    const mappedUrl =
+      !standaloneSingleHtml && assetUrlMap
+        ? assetUrlMap[f.path] || assetUrlMap[f.path.toLowerCase()]
+        : undefined;
+    const directCloudUrl =
+      !mappedUrl && isCloudAssetIdLike(f.assetId) && isHttpsCloudUrl(f.data)
+        ? f.data
+        : undefined;
+    const externalUrl = mappedUrl || directCloudUrl;
+    if (externalUrl) {
+      includedAssets.push(f.path);
+      virtualAssets[f.path] = {
+        url: externalUrl,
+        mime: f.mime || 'application/octet-stream',
+        isText: false,
+      };
+      continue;
+    }
+
+    if ((isLocalOnlyAssetId(f.assetId) || isCloudAssetIdLike(f.assetId)) && !f.data) {
+      continue;
+    }
+
     const estSize = f.size || 0;
     if (includedBytes + estSize > PROJECT_LIMITS.MAX_PREVIEW_ASSETS_BYTES) {
       problems.push({

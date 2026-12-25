@@ -412,7 +412,7 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <>
       {/* Slim Top Bar: 48px on desktop, safe-area & touch-aware on mobile */}
-      <header className="pt-safe pl-[max(0.5rem,var(--safe-left))] pr-[max(0.5rem,var(--safe-right))] sm:pl-[max(1rem,var(--safe-left))] sm:pr-[max(1rem,var(--safe-right))] min-h-[calc(48px+var(--safe-top))] bg-elevated glass-panel border-b border-subtle text-primary flex items-center justify-between gap-1.5 sm:gap-3 select-none z-30 whitespace-nowrap overflow-x-hidden">
+      <header className="pt-safe pl-[max(0.5rem,var(--safe-left))] pr-[max(0.5rem,var(--safe-right))] sm:pl-[max(1rem,var(--safe-left))] sm:pr-[max(1rem,var(--safe-right))] min-h-[calc(48px+var(--safe-top))] bg-elevated glass-panel border-b border-subtle text-primary flex items-center justify-between gap-2 sm:gap-3 select-none z-30 whitespace-nowrap">
         {/* ========================================================= */}
         {/* ZONE 1: LEFT - Brand Logo & View Switcher                 */}
         {/* ========================================================= */}
@@ -429,19 +429,14 @@ export const Header: React.FC<HeaderProps> = ({
               e.preventDefault();
               onGoHome?.();
             }}
-            className="flex items-center gap-2 flex-shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1 py-0.5 -ml-1 hover:bg-[var(--border-subtle)] active:scale-[0.98] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-base)]"
+            className="flex items-center gap-2 flex-shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1 py-0.5 -ml-1 hover:bg-[var(--border-subtle)] active:scale-[0.98] transition-[background-color,transform] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-base)]"
           >
             <div className="w-7 h-7 rounded-[var(--radius-sm)] bg-accent text-accent-on flex items-center justify-center shadow-xs">
               <Code2 className="w-4 h-4 text-accent-on" strokeWidth={1.5} />
             </div>
-            <div className="hidden sm:flex items-center gap-1.5 flex-shrink-0">
-              <span className="font-semibold text-xs tracking-tight text-primary">
-                Coderlive
-              </span>
-              <span className="text-[9px] font-mono font-semibold tracking-wider uppercase px-1.5 py-0.2 rounded-full bg-accent-soft text-accent border border-[var(--accent-base)]/25">
-                PRO
-              </span>
-            </div>
+            <span className="hidden sm:inline font-semibold text-sm tracking-tight text-primary whitespace-nowrap shrink-0">
+              Coderlive
+            </span>
           </a>
 
           {/* Reopen Activity Bar button when left sidebar is collapsed */}
@@ -502,7 +497,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           ) : (
             /* Editable Project Title (or read-only title for non-owner team members) */
-            <div className="flex items-center gap-1 sm:gap-1.5 min-w-0 max-w-full sm:max-w-[240px] md:max-w-[300px] lg:max-w-[360px]">
+            <div className="flex items-center gap-1 sm:gap-1.5 min-w-0 max-w-full md:max-w-[320px] lg:max-w-[400px]">
               {isEditingTitle && canEditTitle ? (
                 <div className="flex items-center gap-1 min-w-0 w-full">
                   <input
@@ -521,7 +516,7 @@ export const Header: React.FC<HeaderProps> = ({
                       }
                     }}
                     maxLength={60}
-                    className="px-2 py-1 sm:py-0.5 h-9 sm:h-6.5 bg-panel border border-[var(--accent-base)] rounded-[var(--radius-xs)] text-base sm:text-xs font-medium text-primary focus:outline-none w-full"
+                    className="px-2 py-1 sm:py-0.5 h-9 sm:h-7 bg-panel border border-[var(--accent-base)] rounded-[var(--radius-xs)] text-base sm:text-xs font-medium text-primary focus:outline-none w-full"
                   />
                   <button
                     onMouseDown={handleFinishEditingTitle}
@@ -543,7 +538,7 @@ export const Header: React.FC<HeaderProps> = ({
                       : `Nhấp để đổi tên: ${currentProjectTitle}`
                   }
                   aria-label={`Tên dự án: ${currentProjectTitle}. Nhấn để đổi tên`}
-                  className="touch-target-h flex items-center gap-1.5 px-2 py-1 h-6.5 rounded-[var(--radius-xs)] hover:bg-[var(--border-subtle)] text-left text-xs font-medium text-primary transition-colors group/edit min-w-0 outline-none cursor-pointer"
+                  className="touch-target-h flex items-center gap-1.5 px-2 py-1 h-7 rounded-[var(--radius-xs)] hover:bg-[var(--border-subtle)] text-left text-xs sm:text-[13px] font-medium text-primary transition-colors group/edit min-w-0 outline-none cursor-pointer"
                 >
                   <span className="truncate">{currentProjectTitle}</span>
                   <Edit3 className="w-3 h-3 text-muted group-hover/edit:text-accent flex-shrink-0" strokeWidth={1.5} />
@@ -551,23 +546,23 @@ export const Header: React.FC<HeaderProps> = ({
               ) : (
                 <div
                   title="Chỉ chủ sở hữu mới có thể đổi tên dự án nhóm"
-                  className="flex items-center gap-1.5 px-2 py-1 h-6.5 rounded-[var(--radius-xs)] text-xs font-medium text-primary min-w-0"
+                  className="flex items-center gap-1.5 px-2 py-1 h-7 rounded-[var(--radius-xs)] text-xs sm:text-[13px] font-medium text-primary min-w-0"
                 >
                   <span className="truncate">{currentProjectTitle}</span>
                 </div>
               )}
 
-              {/* Team badge + members/invite quick buttons */}
+              {/* Team badge + members/invite quick buttons (show progressively so title never crushes) */}
               {isCollabProject && (
-                <div className="hidden sm:flex items-center gap-1 flex-shrink-0">
+                <div className="hidden lg:flex items-center gap-1 flex-shrink-0">
                   <button
                     type="button"
                     onClick={onOpenCollabMembers}
                     title={isTouch ? undefined : 'Xem & quản lý thành viên dự án nhóm'}
-                    className="touch-target-h inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-accent-soft text-accent border border-[var(--accent-base)]/30 font-medium hover:opacity-90 cursor-pointer"
+                    className="touch-target-h inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-[var(--radius-sm)] bg-accent-soft text-accent border border-[var(--accent-base)]/25 font-medium hover:opacity-90 cursor-pointer whitespace-nowrap"
                   >
-                    <Users className="w-2.5 h-2.5" strokeWidth={1.5} />
-                    <span>Nhóm • {collabMemberCount}</span>
+                    <Users className="w-3 h-3" strokeWidth={1.5} />
+                    <span className="tabular-nums">Nhóm · {collabMemberCount}</span>
                   </button>
 
                   {collabRole === 'owner' && onOpenCollabInvite && (
@@ -575,12 +570,12 @@ export const Header: React.FC<HeaderProps> = ({
                       type="button"
                       onClick={onOpenCollabInvite}
                       title={isTouch ? undefined : 'Mời thành viên tham gia dự án nhóm'}
-                      className="touch-target-h inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-panel text-primary border border-default font-medium hover:border-[var(--accent-base)] cursor-pointer"
+                      className="hidden xl:inline-flex touch-target-h items-center gap-1 text-[11px] px-2 py-0.5 rounded-[var(--radius-sm)] bg-panel text-primary border border-default font-medium hover:border-[var(--accent-base)] cursor-pointer whitespace-nowrap"
                     >
-                      <UserPlus className="w-2.5 h-2.5 text-accent" strokeWidth={1.5} />
+                      <UserPlus className="w-3 h-3 text-accent" strokeWidth={1.5} />
                       <span>Mời</span>
                       {pendingJoinRequestsCount > 0 && (
-                        <span className="ml-0.5 px-1 rounded-full bg-accent text-[var(--accent-contrast)] font-mono text-[9px] tabular-nums leading-tight">
+                        <span className="ml-0.5 px-1 rounded-full bg-accent text-[var(--accent-contrast)] font-mono text-[10px] tabular-nums leading-tight">
                           {pendingJoinRequestsCount}
                         </span>
                       )}
@@ -589,11 +584,11 @@ export const Header: React.FC<HeaderProps> = ({
 
                   {collabRole === 'viewer' && (
                     <span
-                      className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-warning-soft text-warning border border-[var(--color-warning)]/30 font-medium"
+                      className="hidden xl:inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-[var(--radius-sm)] bg-warning-soft text-warning border border-[var(--color-warning)]/30 font-medium whitespace-nowrap"
                       title="Bạn đang ở chế độ chỉ xem trong dự án nhóm này"
                     >
-                      <Lock className="w-2.5 h-2.5" strokeWidth={1.5} />
-                      <span>Chế độ chỉ xem</span>
+                      <Lock className="w-3 h-3" strokeWidth={1.5} />
+                      <span>Chỉ xem</span>
                     </span>
                   )}
                 </div>
@@ -602,11 +597,11 @@ export const Header: React.FC<HeaderProps> = ({
               {/* Share badge: strictly when isProjectShared === true */}
               {!isCollabProject && isProjectShared === true && (
                 <span
-                  className="hidden sm:inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-[var(--color-success-soft)] text-[var(--color-success)] border border-[var(--color-success)]/30 flex-shrink-0 font-medium"
+                  className="hidden lg:inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-[var(--radius-sm)] bg-[var(--color-success-soft)] text-[var(--color-success)] border border-[var(--color-success)]/30 flex-shrink-0 font-medium whitespace-nowrap"
                   title="Dự án này đang được chia sẻ công khai"
                 >
-                  <Globe className="w-2.5 h-2.5" strokeWidth={1.5} />
-                  <span>Đang chia sẻ</span>
+                  <Globe className="w-3 h-3" strokeWidth={1.5} />
+                  <span>Chia sẻ</span>
                 </span>
               )}
             </div>

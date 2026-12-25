@@ -164,13 +164,13 @@ export const Toast: React.FC<ToastProps> = ({
   }[type];
 
   return createPortal(
-    <div className="fixed bottom-[calc(4.5rem+var(--safe-bottom))] md:bottom-[calc(1.25rem+var(--safe-bottom))] right-[calc(1rem+var(--safe-right))] left-[calc(1rem+var(--safe-left))] sm:left-auto z-[99999] flex justify-center sm:justify-end pointer-events-none animate-in fade-in slide-in-from-bottom-3 duration-200">
+    <div className="fixed bottom-[var(--toast-bottom-mobile,calc(4.25rem+var(--safe-bottom)))] md:bottom-[var(--toast-bottom-desktop,calc(2rem+var(--safe-bottom)))] right-[calc(1rem+var(--safe-right))] left-[calc(1rem+var(--safe-left))] sm:left-auto z-[99999] flex justify-center sm:justify-end pointer-events-none animate-in fade-in slide-in-from-bottom-3 duration-200 transition-[bottom] duration-150">
       <div
-        className={`px-3.5 py-2 bg-elevated border ${typeBorder} rounded-[var(--radius-sm)] shadow-[var(--shadow-elevated)] text-xs font-medium text-primary flex items-center gap-2.5 max-w-full ${
+        className={`px-3.5 py-2.5 bg-elevated border ${typeBorder} rounded-[var(--radius-sm)] shadow-[var(--shadow-elevated)] text-xs font-medium text-primary flex items-center gap-2.5 max-w-[min(420px,100%)] leading-snug break-words ${
           actionLabel && onAction ? 'pointer-events-auto' : ''
         }`}
       >
-        <span>{message}</span>
+        <span className="min-w-0 break-words">{message}</span>
         {actionLabel && onAction && (
           <button
             type="button"

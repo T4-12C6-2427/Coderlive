@@ -783,7 +783,16 @@ export class CollabProvider {
    * Nhập một hoặc nhiều tệp từ máy tính vào CRDT VFS (tự tạo thư mục nếu có relativePath)
    */
   public importVfsFiles(
-    files: Array<{ name: string; content: string; relativePath?: string }>,
+    files: Array<{
+      name: string;
+      content: string;
+      relativePath?: string;
+      kind?: 'text' | 'image' | 'font' | 'other';
+      mime?: string;
+      data?: string;
+      size?: number;
+      assetId?: string;
+    }>,
     targetParentId: string | null
   ): {
     ok: boolean;
@@ -814,7 +823,13 @@ export class CollabProvider {
       };
     }
 
-    const incomingChars = files.reduce((sum, f) => sum + (f.content ? f.content.length : 0), 0);
+    const incomingChars = files.reduce((sum, f) => {
+      const isBinaryOrLocal =
+        (f.kind && f.kind !== 'text') ||
+        Boolean(f.assetId?.startsWith('local_') || f.assetId?.startsWith('cloud_'));
+      if (isBinaryOrLocal) return sum;
+      return sum + (f.content ? f.content.length : 0);
+    }, 0);
     if (incomingChars > 650_000) {
       return {
         ok: false,
@@ -822,7 +837,7 @@ export class CollabProvider {
         firstImportedId: null,
         firstImportedHtmlId: null,
         expandedFolderIds: {},
-        error: 'Tổng dung lượng tệp tải lên vượt quá giới hạn đồng bộ (~650 KB) của dự án nhóm.',
+        error: 'Tổng dung lượng tệp văn bản tải lên vượt quá giới hạn đồng bộ (~650 KB) của dự án nhóm.',
       };
     }
 
@@ -837,19 +852,44 @@ export class CollabProvider {
 
       for (const item of files) {
         const pathInput = item.relativePath && item.relativePath.trim() ? item.relativePath : item.name;
+        const isBinary = Boolean(item.kind && item.kind !== 'text');
         const res = createNodesAtPath(workingNodes, targetParentId, 'file', pathInput, {
-          contentOverride: item.content,
+          contentOverride: isBinary ? '' : item.content,
           overwriteExistingFile: true,
         });
         if (!res.ok) continue;
 
-        for (const [id, node] of Object.entries(res.nodes)) {
+        const nextNodes = { ...res.nodes };
+        if (isBinary && nextNodes[res.targetId]) {
+          const isExternalRef = Boolean(
+            item.assetId &&
+              (item.assetId.startsWith('local_') || item.assetId.startsWith('cloud_'))
+          );
+          nextNodes[res.targetId] = {
+            ...nextNodes[res.targetId],
+            kind: item.kind,
+            mime: item.mime || 'application/octet-stream',
+            data: isExternalRef ? '' : item.data || '',
+            size: typeof item.size === 'number' ? item.size : nextNodes[res.targetId].size,
+            ...(item.assetId ? { assetId: item.assetId } : {}),
+            content: '',
+            updatedAt: Date.now(),
+          };
+        }
+
+        for (const [id, node] of Object.entries(nextNodes)) {
           const prevNode = workingNodes[id];
-          if (!prevNode || prevNode.content !== node.content || prevNode.updatedAt !== node.updatedAt) {
+          if (
+            !prevNode ||
+            prevNode.content !== node.content ||
+            prevNode.updatedAt !== node.updatedAt ||
+            prevNode.assetId !== node.assetId ||
+            prevNode.data !== node.data
+          ) {
             touchedIds.add(id);
           }
         }
-        workingNodes = res.nodes;
+        workingNodes = nextNodes;
         expandedFolderIds = { ...expandedFolderIds, ...res.expandedFolderIds };
         if (!firstImportedId) firstImportedId = res.targetId;
         const lowerName = res.finalName.toLowerCase();
@@ -864,7 +904,7 @@ export class CollabProvider {
           const node = workingNodes[id];
           if (!node) continue;
           this.yVfsNodes.set(id, serializeVfsNodeMeta(node));
-          if (node.type === 'file') {
+          if (node.type === 'file' && (!node.kind || node.kind === 'text')) {
             applyStringDiffToYText(
               this.getFileYText(id),
               node.content || '',

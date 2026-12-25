@@ -377,7 +377,7 @@ export const LearnPage: React.FC<LearnPageProps> = ({
             onClick={handleToggleDropdown}
             aria-haspopup="true"
             aria-expanded={showCourseSelector}
-            className="touch-target-h h-8 px-2 sm:px-2.5 rounded-[var(--radius-sm)] bg-panel hover:bg-hover text-xs font-bold text-primary border border-default transition-all flex items-center gap-1.5 sm:gap-2 cursor-pointer min-w-0 focus-visible:ring-1 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
+            className="touch-target-h h-8 px-2 sm:px-2.5 rounded-[var(--radius-sm)] bg-panel hover:bg-hover text-xs font-bold text-primary border border-default transition-colors flex items-center gap-1.5 sm:gap-2 cursor-pointer min-w-0 focus-visible:ring-1 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
             title={isTouch ? undefined : 'Đổi khóa học lập trình'}
             aria-label={`Khóa học hiện tại: ${currentCourse.title}. Nhấn để đổi khóa học`}
           >
@@ -388,7 +388,7 @@ export const LearnPage: React.FC<LearnPageProps> = ({
             >
               {getCourseBadge(activeCourseId).label}
             </div>
-            <span className="hidden min-[420px]:inline truncate max-w-[100px] sm:max-w-[180px]">
+            <span className="hidden min-[380px]:inline truncate max-w-[140px] sm:max-w-[210px]">
               {currentCourse.title}
             </span>
             <ChevronDown
@@ -462,7 +462,7 @@ export const LearnPage: React.FC<LearnPageProps> = ({
           {activeTab === 'lessons' && (
             <>
               <span className="opacity-50 flex-shrink-0">›</span>
-              <span className="text-primary font-semibold truncate max-w-[180px] sm:max-w-xs">
+              <span className="text-primary font-semibold truncate max-w-[240px] sm:max-w-md">
                 Bài {currentLesson.order}: {currentLesson.title}
               </span>
             </>
@@ -530,15 +530,15 @@ export const LearnPage: React.FC<LearnPageProps> = ({
                     onClick={() => handleSelectSearchResult(item)}
                     className="w-full text-left px-2.5 py-2 rounded-[var(--radius-sm)] hover:bg-hover transition-colors flex flex-col gap-0.5 cursor-pointer"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-primary truncate">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-xs font-medium text-primary line-clamp-2 leading-snug">
                         {item.title}
                       </span>
-                      <span className="text-[10px] font-mono text-muted flex-shrink-0">
+                      <span className="text-[11px] font-mono text-muted flex-shrink-0">
                         {item.kind === 'lesson' ? 'Bài học' : 'Tra cứu'}
                       </span>
                     </div>
-                    <span className="text-[10px] text-secondary truncate">
+                    <span className="text-[11px] text-secondary line-clamp-2 leading-snug">
                       {item.subtitle}
                     </span>
                   </button>
@@ -605,7 +605,7 @@ export const LearnPage: React.FC<LearnPageProps> = ({
           <>
             {/* Backdrop */}
             <div
-              className="fixed inset-0 z-[9998] bg-black/40 backdrop-blur-xs transition-opacity"
+              className="fixed inset-0 z-[9998] bg-overlay backdrop-blur-xs transition-opacity"
               onClick={() => setShowCourseSelector(false)}
             />
 
@@ -619,7 +619,7 @@ export const LearnPage: React.FC<LearnPageProps> = ({
               aria-label="Danh sách khóa học lập trình"
               className="fixed z-[9999] w-80 max-w-[calc(100vw-24px)] max-h-[calc(var(--app-height,100dvh)-72px-var(--safe-bottom))] overflow-y-auto overscroll-contain p-2.5 bg-elevated border border-default rounded-[var(--radius-lg)] shadow-2xl animate-in fade-in zoom-in-95 duration-150 select-none"
             >
-              <div className="px-2 py-1.5 text-[11px] font-bold text-muted uppercase tracking-wider flex items-center gap-1.5">
+              <div className="px-2 py-1.5 text-xs font-semibold text-muted flex items-center gap-1.5">
                 <LayoutGrid className="w-3.5 h-3.5 text-accent" />
                 <span>Chọn khóa học lập trình</span>
               </div>
@@ -641,7 +641,7 @@ export const LearnPage: React.FC<LearnPageProps> = ({
                       <button
                         key={course.id}
                         onClick={() => handleSelectCourse(course.id)}
-                        className={`touch-target-h w-full text-left p-2.5 rounded-[var(--radius-md)] transition-all flex items-start gap-2.5 ${
+                        className={`touch-target-h w-full text-left p-2.5 rounded-[var(--radius-md)] transition-colors flex items-start gap-2.5 ${
                           isSelected
                             ? 'bg-accent-soft border border-[var(--accent-base)]/50 text-accent font-semibold'
                             : 'hover:bg-hover text-secondary hover:text-primary border border-transparent cursor-pointer'
@@ -654,16 +654,16 @@ export const LearnPage: React.FC<LearnPageProps> = ({
                         </div>
 
                         <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-bold text-primary truncate flex items-center gap-1.5">
-                              {course.title}
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-xs font-bold text-primary line-clamp-2 leading-snug flex items-center gap-1.5">
+                              <span>{course.title}</span>
                               {isSelected && (
                                 <Check className="w-3.5 h-3.5 text-success flex-shrink-0" strokeWidth={2.5} />
                               )}
                             </span>
 
                             <span
-                              className={`text-[10px] px-1.5 py-0.5 rounded font-mono font-semibold ${
+                              className={`text-[11px] px-1.5 py-0.5 rounded-[var(--radius-xs)] font-mono font-semibold flex-shrink-0 whitespace-nowrap ${
                                 isSelected
                                   ? 'bg-success-soft text-success border border-[var(--color-success)]/30'
                                   : 'bg-panel text-muted'
@@ -673,7 +673,7 @@ export const LearnPage: React.FC<LearnPageProps> = ({
                             </span>
                           </div>
 
-                          <p className="text-[11px] text-muted line-clamp-1 mt-0.5">
+                          <p className="text-[11px] text-muted line-clamp-2 leading-snug mt-0.5">
                             {course.subtitle}
                           </p>
                         </div>

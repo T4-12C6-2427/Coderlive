@@ -413,26 +413,13 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
       <aside className="w-full md:w-80 lg:w-88 flex-shrink-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-5 bg-elevated">
         {/* Tóm tắt & nút Yêu thích */}
         <div className="flex items-start justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge variant={difficultyBadgeVariant} size="sm">
               {template.difficulty}
             </Badge>
-            {hasHtml && (
-              <Badge variant="default" size="sm">
-                HTML
-              </Badge>
-            )}
-            {hasCss && (
-              <Badge variant="default" size="sm">
-                CSS
-              </Badge>
-            )}
-            {hasJs && (
-              <Badge variant="default" size="sm">
-                JS
-              </Badge>
-            )}
-            <span className="text-[11px] font-mono text-muted tabular-nums ml-1">
+            <span className="text-[11px] font-mono text-secondary tabular-nums">
+              {[hasHtml && 'HTML', hasCss && 'CSS', hasJs && 'JS'].filter(Boolean).join(' · ')}
+              {' · '}
               {lineCount} dòng
             </span>
           </div>
@@ -458,7 +445,7 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
 
         {/* Bạn sẽ học */}
         <section className="space-y-2.5">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted">
+          <h4 className="text-xs font-semibold text-muted">
             Bạn sẽ học
           </h4>
           <ul className="space-y-2">
@@ -477,7 +464,7 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
         {/* Bài học liên quan */}
         {template.relatedLessons.length > 0 && (
           <section className="space-y-2.5 pt-2 border-t border-subtle">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-muted flex items-center gap-1.5">
+            <h4 className="text-xs font-semibold text-muted flex items-center gap-1.5">
               <BookOpen className="w-3.5 h-3.5 text-accent" />
               <span>Xem bài học liên quan</span>
             </h4>
@@ -489,10 +476,10 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
                   onClick={() => onOpenRelatedLesson(rel)}
                   className="w-full min-h-[44px] md:min-h-[38px] text-left px-3 py-2 rounded-[var(--radius-sm)] bg-panel hover:bg-[var(--border-subtle)] border border-default hover:border-[var(--accent-base)]/40 transition-colors flex items-center justify-between gap-2 cursor-pointer group"
                 >
-                  <span className="text-xs font-medium text-primary group-hover:text-accent truncate">
+                  <span className="text-xs font-medium text-primary group-hover:text-accent line-clamp-2 leading-snug">
                     {rel.title}
                   </span>
-                  <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-accent-soft text-accent flex-shrink-0">
+                  <span className="text-[11px] font-mono uppercase px-1.5 py-0.5 rounded-[var(--radius-xs)] bg-accent-soft text-accent flex-shrink-0">
                     {rel.courseId}
                   </span>
                 </button>
@@ -504,7 +491,7 @@ export const TemplatePreviewModal: React.FC<TemplatePreviewModalProps> = ({
         {/* Từ khóa mẫu */}
         {template.tags.length > 0 && (
           <section className="space-y-2 pt-2 border-t border-subtle">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-muted">
+            <h4 className="text-xs font-semibold text-muted">
               Chủ đề
             </h4>
             <div className="flex flex-wrap gap-1.5">

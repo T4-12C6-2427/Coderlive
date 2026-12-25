@@ -150,7 +150,33 @@ service cloud.firestore {
             && data.mime.size() <= 120
             && data.size is number
             && data.size >= 0
-            && data.size <= 716800
+            && (
+              data.size <= 716800
+              || (
+                data.kind != 'text'
+                && 'assetId' in data
+                && data.assetId is string
+                && data.assetId.matches('^local_.*')
+                && (!('data' in data) || data.data == '')
+                && data.size <= 107374182400
+              )
+              || (
+                data.kind != 'text'
+                && 'assetId' in data
+                && data.assetId is string
+                && data.assetId.matches('^(cloud_|gdrive_).*')
+                && (
+                  !('data' in data)
+                  || data.data == ''
+                  || (
+                    data.data is string
+                    && data.data.size() <= 2048
+                    && data.data.matches('^https://(firebasestorage|storage|drive)\\.google(apis)?\\.com/.*')
+                  )
+                )
+                && data.size <= 1099511627776
+              )
+            )
             && data.updatedAt is number
             && (
               (data.kind == 'text' && (!('content' in data) || (data.content is string && data.content.size() <= 524288)))

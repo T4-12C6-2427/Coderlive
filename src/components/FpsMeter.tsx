@@ -147,20 +147,20 @@ export const FpsMeter: React.FC<FpsMeterProps> = ({
     ? 'calc(6.25rem + var(--safe-top))'
     : 'calc(3.65rem + var(--safe-top))';
 
-  let bottomValue = 'calc(2.15rem + var(--safe-bottom))';
+  let bottomValue = 'calc(2rem + var(--safe-bottom))';
   if (corner === 'bottom-right') {
     if (!isDesktop && isMobileRunVisible) {
       bottomValue = 'calc(8.5rem + var(--safe-bottom))';
     } else if (isCollabStripVisible) {
       bottomValue = isDesktop
-        ? 'calc(4.5rem + var(--safe-bottom))'
-        : 'calc(8.5rem + var(--safe-bottom))';
+        ? 'calc(4rem + var(--safe-bottom))'
+        : 'calc(7.5rem + var(--safe-bottom))';
     } else if (!isDesktop && hasMobileBottomNav) {
-      bottomValue = 'calc(5.25rem + var(--safe-bottom))';
+      bottomValue = 'calc(4.5rem + var(--safe-bottom))';
     }
   } else if (corner === 'bottom-left') {
     if (!isDesktop && hasMobileBottomNav) {
-      bottomValue = 'calc(5.25rem + var(--safe-bottom))';
+      bottomValue = 'calc(4.5rem + var(--safe-bottom))';
     }
   }
 

@@ -16,6 +16,7 @@ import {
 import { Header } from './components/Header';
 import { EditorPane } from './components/EditorPane';
 import { ImportedVfsFileItem } from './components/FileExplorer';
+import { MediaInsertModal } from './components/MediaInsertModal';
 import { PreviewPane } from './components/PreviewPane';
 import { Resizer } from './components/Resizer';
 import { ConfirmModal } from './components/ConfirmModal';
@@ -237,6 +238,27 @@ import { compileVirtualProjectPreview, VfsMissingReference } from './lib/vfsComp
 import { buildSingleFileHtmlExport, exportTabProjectToZip, exportVfsProjectToZip } from './lib/vfsZipExport';
 import { parseAndValidateZipBuffer } from './lib/vfsZipImport';
 import {
+  deleteLocalMediaBlobs,
+  generateLocalAssetId,
+  getLocalMediaRecord,
+  isLocalAssetId,
+  preloadLocalAssetUrls,
+  revokeUnusedLocalAssetUrls,
+  saveLocalMediaBlob,
+  subscribeLocalMediaChanged,
+} from './lib/localMediaStorage';
+import {
+  deleteCloudMediaObject,
+  generateCloudAssetId,
+  isCloudAssetId,
+  isCloudStorageAvailable,
+  isFirebaseStorageDownloadUrl,
+  isGDriveRealAssetId,
+  resolveCloudMediaUrl,
+  startCloudMediaUpload,
+} from './lib/cloudMediaStorage';
+import { buildQuickMediaSnippet } from './lib/mediaSnippetBuilder';
+import {
   isSimpleThreeTabFileList,
   vfsNodesToProjectFiles,
 } from './lib/projectFileRules';
@@ -291,7 +313,7 @@ const CollabConnectionBanner: React.FC<{
 export default function App() {
   const viewport = useVisualViewport();
   const isSplitDesktop = viewport.width >= 768;
-  const { currentUser, loading: authLoading } = useAuth();
+  const { currentUser, loading: authLoading, isDriveConnected, connectGoogleDrive } = useAuth();
   const { settings, updateSettings, toggleThemeMode } = useTheme();
   const theme = settings.mode;
   const handleToggleTheme = toggleThemeMode;
@@ -665,6 +687,142 @@ export default function App() {
 
   const currentAutoLink = activeVfsWorkspace.autoLink ?? true;
 
+  // Đồng bộ URL cục bộ (IndexedDB Blob) và URL đám mây (Firebase Storage) cho mọi tệp media
+  const [localAssetUrlMap, setLocalAssetUrlMap] = useState<Record<string, string>>({});
+  const [missingLocalAssetIds, setMissingLocalAssetIds] = useState<Set<string>>(() => new Set());
+  const [localMediaRefreshTick, setLocalMediaRefreshTick] = useState(0);
+  const [mediaPreviewNodeId, setMediaPreviewNodeId] = useState<string | null>(null);
+  const [showCodeWhileViewingMedia, setShowCodeWhileViewingMedia] = useState<boolean>(false);
+  const [mediaInsertModalState, setMediaInsertModalState] = useState<{
+    isOpen: boolean;
+    initialNodeId: string | null;
+  }>({ isOpen: false, initialNodeId: null });
+  const [insertSnippetRequest, setInsertSnippetRequest] = useState<{
+    snippet: string;
+    nonce: number;
+  } | null>(null);
+  const insertSnippetNonceRef = useRef(0);
+
+  const activeMediaProjectId = activeCollabProject?.id || activeProject?.id;
+  const canUseCloudStorage = Boolean(
+    isVfsMode &&
+      !isSharedView &&
+      activeMediaProjectId &&
+      isDriveConnected &&
+      isCloudStorageAvailable()
+  );
+
+  const mediaPreviewData = useMemo(() => {
+    if (!isVfsMode || !mediaPreviewNodeId) return null;
+    const node = activeVfsWorkspace.nodes[mediaPreviewNodeId];
+    if (!node || node.type !== 'file' || !node.kind || node.kind === 'text') return null;
+    return {
+      node,
+      filePath: getNodePath(activeVfsWorkspace.nodes, node.id),
+    };
+  }, [isVfsMode, mediaPreviewNodeId, activeVfsWorkspace.nodes]);
+
+  useEffect(() => {
+    return subscribeLocalMediaChanged(() => {
+      setLocalMediaRefreshTick((t) => t + 1);
+    });
+  }, []);
+
+  const localAssetSignature = useMemo(() => {
+    const entries: string[] = [];
+    for (const node of Object.values(activeVfsWorkspace.nodes)) {
+      if (node.type === 'file' && isLocalAssetId(node.assetId)) {
+        const p = getNodePath(activeVfsWorkspace.nodes, node.id);
+        entries.push(`L:${node.assetId}:${p}`);
+      } else if (node.type === 'file' && isCloudAssetId(node.assetId)) {
+        const p = getNodePath(activeVfsWorkspace.nodes, node.id);
+        const hasUrl = isFirebaseStorageDownloadUrl(node.data) ? '1' : '0';
+        entries.push(`C:${node.assetId}:${p}:${hasUrl}`);
+      }
+    }
+    return entries.sort().join('|');
+  }, [activeVfsWorkspace.nodes]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const localEntries: Array<{ assetId: string; path: string }> = [];
+    const cloudEntries: Array<{ assetId: string; path: string; data?: string }> = [];
+    const activeIds = new Set<string>();
+    for (const node of Object.values(activeVfsWorkspace.nodes)) {
+      if (node.type === 'file' && isLocalAssetId(node.assetId) && node.assetId) {
+        activeIds.add(node.assetId);
+        localEntries.push({
+          assetId: node.assetId,
+          path: getNodePath(activeVfsWorkspace.nodes, node.id),
+        });
+      } else if (node.type === 'file' && isCloudAssetId(node.assetId) && node.assetId) {
+        activeIds.add(node.assetId);
+        cloudEntries.push({
+          assetId: node.assetId,
+          path: getNodePath(activeVfsWorkspace.nodes, node.id),
+          data: node.data,
+        });
+      }
+    }
+    if (localEntries.length === 0 && cloudEntries.length === 0) {
+      revokeUnusedLocalAssetUrls(activeIds);
+      setLocalAssetUrlMap((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setMissingLocalAssetIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+
+    void (async () => {
+      try {
+        const res = await preloadLocalAssetUrls(Array.from(activeIds));
+        if (cancelled) return;
+        const nextMap: Record<string, string> = {};
+        const nextMissing = new Set<string>();
+        for (const item of localEntries) {
+          const url = res.urlsByAssetId[item.assetId];
+          if (url) {
+            nextMap[item.path] = url;
+          } else {
+            nextMissing.add(item.assetId);
+          }
+        }
+        const unresolvedCloud: Array<{ assetId: string; path: string; data?: string }> = [];
+        for (const item of cloudEntries) {
+          if (isFirebaseStorageDownloadUrl(item.data)) {
+            nextMap[item.path] = item.data!.trim();
+          } else if (res.urlsByAssetId[item.assetId]) {
+            nextMap[item.path] = res.urlsByAssetId[item.assetId];
+          } else {
+            unresolvedCloud.push(item);
+          }
+        }
+        if (unresolvedCloud.length > 0) {
+          await Promise.all(
+            unresolvedCloud.map(async (item) => {
+              const url = await resolveCloudMediaUrl({
+                assetId: item.assetId,
+                isCollab: isCollabMode,
+                userId: currentUser?.uid,
+                projectId: activeMediaProjectId,
+                inlineDataUrl: item.data,
+              });
+              if (url) {
+                nextMap[item.path] = url;
+              }
+            })
+          );
+        }
+        if (cancelled) return;
+        revokeUnusedLocalAssetUrls(activeIds);
+        setLocalAssetUrlMap(nextMap);
+        setMissingLocalAssetIds(nextMissing);
+      } catch {}
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [localAssetSignature, localMediaRefreshTick, activeMediaProjectId, isCollabMode, currentUser?.uid, isDriveConnected]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const compiledPreview = useMemo(() => {
     const token = `ch_${refreshTrigger}_${Date.now().toString(36)}_${Math.random()
       .toString(36)
@@ -674,7 +832,10 @@ export default function App() {
         previewVfsSnapshot.nodes,
         previewVfsSnapshot.activeHtmlId,
         token,
-        { fallbackInjectLegacyStyleAndScript: isCollabMode ? true : currentAutoLink }
+        {
+          fallbackInjectLegacyStyleAndScript: isCollabMode ? true : currentAutoLink,
+          assetUrlMap: localAssetUrlMap,
+        }
       );
       return {
         token,
@@ -695,9 +856,18 @@ export default function App() {
       activeHtmlPath: null as string | null,
       missingReferences: [] as VfsMissingReference[],
       fileIndexMap: {} as Record<number, string>,
+      problems: [] as Array<{
+        id: string;
+        severity: 'error' | 'warn' | 'info';
+        filePath: string;
+        line: number;
+        col: number;
+        message: string;
+        ruleId: string;
+      }>,
       isVfs: false as const,
     };
-  }, [isVfsMode, isCollabMode, currentAutoLink, previewVfsSnapshot, previewSnapshot, refreshTrigger]);
+  }, [isVfsMode, isCollabMode, currentAutoLink, previewVfsSnapshot, previewSnapshot, refreshTrigger, localAssetUrlMap]);
 
   const vfsHtmlPages = useMemo(() => {
     if (!isVfsMode) return undefined;
@@ -993,6 +1163,29 @@ export default function App() {
   const consoleMessagesRef = useRef<ConsoleMessage[]>([]);
   consoleMessagesRef.current = consoleMessages;
   const [staticIssues, setStaticIssues] = useState<StaticIssue[]>([]);
+  const mergedStaticIssues = useMemo<StaticIssue[]>(() => {
+    if (!isVfsMode || !compiledPreview.problems || compiledPreview.problems.length === 0) {
+      return staticIssues;
+    }
+    const localMissing = compiledPreview.problems.filter((p) => p.ruleId === 'missing-local-asset');
+    if (localMissing.length === 0) return staticIssues;
+    const extras: StaticIssue[] = localMissing.map((p) => {
+      const ext = p.filePath.split('.').pop()?.toLowerCase() || '';
+      const tab: EditorTab = ext === 'css' ? 'css' : ext === 'js' || ext === 'mjs' ? 'js' : 'html';
+      return {
+        id: p.id,
+        severity: 'info',
+        category: 'project',
+        tab,
+        line: p.line || 1,
+        col: p.col || 1,
+        message: p.message,
+        ruleId: p.ruleId,
+        filePath: p.filePath,
+      };
+    });
+    return [...staticIssues, ...extras];
+  }, [isVfsMode, compiledPreview.problems, staticIssues]);
   const [cursorJumpTarget, setCursorJumpTarget] = useState<{
     tab: EditorTab;
     filePath?: string | null;
@@ -3825,6 +4018,25 @@ export default function App() {
 
   const handleVfsSelectFile = useCallback(
     (fileId: string) => {
+      const activeNodes = isCollabMode
+        ? collabVfsWorkspaceRef.current.nodes
+        : vfsWorkspaceRef.current.nodes;
+      const clickedNode = activeNodes[fileId];
+      if (!clickedNode || clickedNode.type !== 'file') return;
+
+      const isMediaBinary = Boolean(clickedNode.kind && clickedNode.kind !== 'text');
+      if (isMediaBinary) {
+        setMediaPreviewNodeId(fileId);
+        setShowCodeWhileViewingMedia(false);
+        if (!isSplitDesktop) {
+          setMobileTab('preview');
+        }
+        return;
+      }
+
+      // Clicking a text file brings back the code editor on the left side
+      setShowCodeWhileViewingMedia(true);
+
       const computeSelect = (prev: VfsWorkspaceState): VfsWorkspaceState => {
         const node = prev.nodes[fileId];
         if (!node || node.type !== 'file') return prev;
@@ -3875,7 +4087,14 @@ export default function App() {
         scheduleVfsPreviewAndChecks(nextState, true);
       }
     },
-    [isCollabMode, previewFollowsActiveFile, commitCollabVfsWorkspace, commitVfsWorkspace, scheduleVfsPreviewAndChecks]
+    [
+      isCollabMode,
+      isSplitDesktop,
+      previewFollowsActiveFile,
+      commitCollabVfsWorkspace,
+      commitVfsWorkspace,
+      scheduleVfsPreviewAndChecks,
+    ]
   );
 
   const handleVfsCloseOpenFile = useCallback(
@@ -4079,6 +4298,118 @@ export default function App() {
     [isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
   );
 
+  const launchCloudUploadTask = useCallback(
+    (params: {
+      assetId: string;
+      blob: Blob;
+      name: string;
+      mime: string;
+      oldLocalAssetId?: string;
+    }) => {
+      if (!activeMediaProjectId) return;
+      startCloudMediaUpload({
+        assetId: params.assetId,
+        blob: params.blob,
+        name: params.name,
+        mime: params.mime,
+        isCollab: isCollabMode,
+        userId: currentUser?.uid,
+        projectId: activeMediaProjectId,
+        onComplete: ({ assetId: realAssetId, pendingAssetId, downloadUrl }) => {
+          const cleanupIds: string[] = [];
+          if (pendingAssetId && pendingAssetId !== realAssetId) cleanupIds.push(pendingAssetId);
+          if (params.oldLocalAssetId && params.oldLocalAssetId !== realAssetId) {
+            cleanupIds.push(params.oldLocalAssetId);
+          }
+          if (cleanupIds.length > 0) {
+            void deleteLocalMediaBlobs(cleanupIds);
+          }
+
+          if (isCollabMode) {
+            const provider = collabProviderRef.current;
+            const latestCollab = collabVfsWorkspaceRef.current;
+            if (provider) {
+              let matchedNode: VfsNode | null = null;
+              for (const n of Object.values(latestCollab.nodes)) {
+                if (n.type === 'file' && (n.assetId === pendingAssetId || n.assetId === realAssetId)) {
+                  matchedNode = n;
+                  break;
+                }
+              }
+              if (matchedNode) {
+                const matchedPath = getNodePath(latestCollab.nodes, matchedNode.id);
+                const res = provider.importVfsFiles(
+                  [
+                    {
+                      name: matchedNode.name,
+                      relativePath: matchedPath,
+                      content: '',
+                      kind: matchedNode.kind || 'other',
+                      mime: matchedNode.mime || params.mime || 'application/octet-stream',
+                      data: downloadUrl || '',
+                      size: matchedNode.size || params.blob.size,
+                      assetId: realAssetId,
+                    },
+                  ],
+                  null
+                );
+                if (res.ok) {
+                  const latestNodes = provider.getVfsNodesSnapshot().nodes;
+                  const nextState: VfsWorkspaceState = {
+                    ...latestCollab,
+                    nodes: latestNodes,
+                  };
+                  collabVfsWorkspaceRef.current = nextState;
+                  setCollabVfsWorkspace(nextState);
+                  scheduleVfsPreviewAndChecks(nextState, true);
+                }
+              }
+            }
+          } else {
+            const latest = vfsWorkspaceRef.current;
+            let matchedId: string | null = null;
+            for (const [id, n] of Object.entries(latest.nodes)) {
+              if (n.type === 'file' && (n.assetId === pendingAssetId || n.assetId === realAssetId)) {
+                matchedId = id;
+                break;
+              }
+            }
+            if (matchedId) {
+              const nextState: VfsWorkspaceState = {
+                ...latest,
+                nodes: {
+                  ...latest.nodes,
+                  [matchedId]: {
+                    ...latest.nodes[matchedId],
+                    assetId: realAssetId,
+                    data: downloadUrl || '',
+                    updatedAt: Date.now(),
+                  },
+                },
+              };
+              commitVfsWorkspace(nextState);
+              scheduleVfsPreviewAndChecks(nextState, true);
+            }
+          }
+          setLocalMediaRefreshTick((t) => t + 1);
+          showToast(`Đã lưu "${params.name}" lên Google Drive.`, 'success');
+        },
+        onError: (errorMessage) => {
+          setLocalMediaRefreshTick((t) => t + 1);
+          showToast(errorMessage, 'warning');
+        },
+      });
+    },
+    [
+      activeMediaProjectId,
+      isCollabMode,
+      currentUser?.uid,
+      commitVfsWorkspace,
+      scheduleVfsPreviewAndChecks,
+      showToast,
+    ]
+  );
+
   const handleVfsImportFiles = useCallback(
     (
       files: ImportedVfsFileItem[],
@@ -4087,6 +4418,58 @@ export default function App() {
       if (!files || files.length === 0) {
         return { ok: false, count: 0, error: 'Chưa chọn tệp nào.' };
       }
+
+      const pendingCloudUploads: Array<{
+        assetId: string;
+        blob: Blob;
+        name: string;
+        mime: string;
+      }> = [];
+      const preparedFiles: ImportedVfsFileItem[] = files.map((item) => {
+        if (!item.blob) return item;
+        if (canUseCloudStorage && activeMediaProjectId) {
+          const cloudAssetId =
+            item.assetId && isCloudAssetId(item.assetId)
+              ? item.assetId
+              : generateCloudAssetId();
+          pendingCloudUploads.push({
+            assetId: cloudAssetId,
+            blob: item.blob,
+            name: item.name,
+            mime: item.mime || 'application/octet-stream',
+          });
+          void saveLocalMediaBlob(cloudAssetId, item.blob, {
+            name: item.name,
+            mime: item.mime || 'application/octet-stream',
+            projectId: activeMediaProjectId,
+          }).then(() => setLocalMediaRefreshTick((t) => t + 1));
+          return {
+            ...item,
+            assetId: cloudAssetId,
+            data: '',
+            content: '',
+            size: item.size || item.blob.size,
+            blob: undefined,
+          };
+        }
+        const localAssetId =
+          item.assetId && isLocalAssetId(item.assetId)
+            ? item.assetId
+            : generateLocalAssetId();
+        void saveLocalMediaBlob(localAssetId, item.blob, {
+          name: item.name,
+          mime: item.mime || 'application/octet-stream',
+          projectId: activeMediaProjectId,
+        }).then(() => setLocalMediaRefreshTick((t) => t + 1));
+        return {
+          ...item,
+          assetId: localAssetId,
+          data: '',
+          content: '',
+          size: item.size || item.blob.size,
+          blob: undefined,
+        };
+      });
 
       if (isCollabMode) {
         if (isEditorReadOnly) {
@@ -4101,7 +4484,7 @@ export default function App() {
           return { ok: false, count: 0, error: msg };
         }
         const prevNodes = collabVfsWorkspaceRef.current.nodes;
-        const res = provider.importVfsFiles(files, targetParentId);
+        const res = provider.importVfsFiles(preparedFiles, targetParentId);
         if (!res.ok) {
           const msg = res.error || 'Không thể nhập tệp.';
           showToast(msg, 'warning');
@@ -4112,16 +4495,29 @@ export default function App() {
         const latestNodes = provider.getVfsNodesSnapshot().nodes;
         const current = collabVfsWorkspaceRef.current;
         const nextOpen = [...current.openFileIds];
-        if (res.firstImportedId && !nextOpen.includes(res.firstImportedId)) {
-          nextOpen.push(res.firstImportedId);
+        let firstImportedMediaId: string | null = null;
+        if (res.firstImportedId) {
+          const firstNode = latestNodes[res.firstImportedId];
+          if (firstNode && firstNode.kind && firstNode.kind !== 'text') {
+            firstImportedMediaId = res.firstImportedId;
+          } else if (!nextOpen.includes(res.firstImportedId)) {
+            nextOpen.push(res.firstImportedId);
+          }
         }
         for (const [id, node] of Object.entries(latestNodes)) {
-          if (node.type === 'file' && !prevNodes[id] && !nextOpen.includes(id)) {
+          if (
+            node.type === 'file' &&
+            !prevNodes[id] &&
+            (!node.kind || node.kind === 'text') &&
+            !nextOpen.includes(id)
+          ) {
             nextOpen.push(id);
           }
         }
 
-        const nextActiveFile = res.firstImportedId || current.activeFileId;
+        const nextActiveFile = firstImportedMediaId
+          ? current.activeFileId
+          : res.firstImportedId || current.activeFileId;
         const nextPreviewHtmlId =
           res.firstImportedHtmlId ||
           current.activePreviewHtmlId ||
@@ -4143,13 +4539,26 @@ export default function App() {
         collabVfsWorkspaceRef.current = nextState;
         setCollabVfsWorkspace(nextState);
         setIsCollabCodeEmpty(isVfsWorkspaceEmpty(nextState));
-        if (nextActiveFile && latestNodes[nextActiveFile]) {
+        if (!firstImportedMediaId && nextActiveFile && latestNodes[nextActiveFile]) {
           setActiveTab(
             getEditorTabForLanguage(getFileLanguageFromName(latestNodes[nextActiveFile].name))
           );
         }
         scheduleVfsPreviewAndChecks(nextState, true);
-        showToast(`Đã thêm ${res.count} tệp vào dự án`, 'success');
+        if (firstImportedMediaId && !res.firstImportedHtmlId) {
+          setMediaPreviewNodeId(firstImportedMediaId);
+          setShowCodeWhileViewingMedia(false);
+          if (!isSplitDesktop) setMobileTab('preview');
+        }
+        for (const up of pendingCloudUploads) {
+          launchCloudUploadTask(up);
+        }
+        showToast(
+          pendingCloudUploads.length > 0
+            ? `Đang tải ${pendingCloudUploads.length} tệp media lên Google Drive...`
+            : `Đã thêm ${res.count} tệp vào dự án`,
+          'success'
+        );
         return { ok: true, count: res.count };
       }
 
@@ -4157,11 +4566,12 @@ export default function App() {
       let nextNodes = { ...current.nodes };
       let nextExpanded = { ...current.expandedFolderIds };
       const nextOpen = [...current.openFileIds];
-      let firstImportedId: string | null = null;
+      let firstImportedTextId: string | null = null;
+      let firstImportedMediaId: string | null = null;
       let firstImportedHtmlId: string | null = null;
       let importedCount = 0;
 
-      for (const item of files) {
+      for (const item of preparedFiles) {
         const pathInput = item.relativePath && item.relativePath.trim() ? item.relativePath : item.name;
         const isBinary = Boolean(item.kind && item.kind !== 'text');
         const res = createNodesAtPath(nextNodes, targetParentId, 'file', pathInput, {
@@ -4171,23 +4581,27 @@ export default function App() {
         if (!res.ok) continue;
 
         if (isBinary && res.nodes[res.targetId]) {
+          const isExternalRef = isLocalAssetId(item.assetId) || isCloudAssetId(item.assetId);
           res.nodes[res.targetId] = {
             ...res.nodes[res.targetId],
             content: '',
             kind: item.kind,
             mime: item.mime || 'application/octet-stream',
-            data: item.data || '',
+            data: isExternalRef ? '' : item.data || '',
             size: item.size || 0,
+            ...(item.assetId ? { assetId: item.assetId } : {}),
             updatedAt: Date.now(),
           };
+          if (!firstImportedMediaId) firstImportedMediaId = res.targetId;
+        } else {
+          if (!nextOpen.includes(res.targetId)) {
+            nextOpen.push(res.targetId);
+          }
+          if (!firstImportedTextId) firstImportedTextId = res.targetId;
         }
 
         nextNodes = res.nodes;
         nextExpanded = { ...nextExpanded, ...res.expandedFolderIds };
-        if (!nextOpen.includes(res.targetId)) {
-          nextOpen.push(res.targetId);
-        }
-        if (!firstImportedId) firstImportedId = res.targetId;
         if (!firstImportedHtmlId && isHtmlFileName(res.finalName)) {
           firstImportedHtmlId = res.targetId;
         }
@@ -4207,7 +4621,7 @@ export default function App() {
         nodes: nextNodes,
         expandedFolderIds: nextExpanded,
         openFileIds: nextOpen,
-        activeFileId: firstImportedId || current.activeFileId,
+        activeFileId: firstImportedTextId || current.activeFileId,
         activePreviewHtmlId:
           firstImportedHtmlId ||
           current.activePreviewHtmlId ||
@@ -4218,10 +4632,136 @@ export default function App() {
       if (firstImportedHtmlId) setPreviewNavHistory([]);
       commitVfsWorkspace(nextState);
       scheduleVfsPreviewAndChecks(nextState, true);
-      showToast(`Đã thêm ${importedCount} tệp vào dự án`, 'success');
+      if (firstImportedMediaId && !firstImportedHtmlId) {
+        setMediaPreviewNodeId(firstImportedMediaId);
+        setShowCodeWhileViewingMedia(false);
+        if (!isSplitDesktop) setMobileTab('preview');
+      }
+      for (const up of pendingCloudUploads) {
+        launchCloudUploadTask(up);
+      }
+      showToast(
+        pendingCloudUploads.length > 0
+          ? `Đang tải ${pendingCloudUploads.length} tệp media lên Google Drive...`
+          : `Đã thêm ${importedCount} tệp vào dự án`,
+        'success'
+      );
       return { ok: true, count: importedCount };
     },
-    [isCollabMode, isEditorReadOnly, commitVfsWorkspace, scheduleVfsPreviewAndChecks, showToast]
+    [
+      canUseCloudStorage,
+      activeMediaProjectId,
+      isCollabMode,
+      isEditorReadOnly,
+      isSplitDesktop,
+      launchCloudUploadTask,
+      commitVfsWorkspace,
+      scheduleVfsPreviewAndChecks,
+      showToast,
+    ]
+  );
+
+  const handleSyncLocalMediaToCloud = useCallback(
+    async (node: VfsNode, filePath: string) => {
+      if (!activeMediaProjectId) {
+        showToast('Vui lòng mở một dự án trước khi lưu tệp lên Google Drive.', 'warning');
+        return;
+      }
+      if (!isDriveConnected) {
+        try {
+          const token = await connectGoogleDrive();
+          if (!token) {
+            showToast('Chưa nhận được quyền Google Drive. Vui lòng thử lại và tích chọn cấp quyền.', 'warning');
+            return;
+          }
+        } catch (err: any) {
+          const code = String(err?.code || '');
+          if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+            showToast('Không thể kết nối Google Drive. Vui lòng thử lại.', 'warning');
+          }
+          return;
+        }
+      }
+      if (!node.assetId || !isLocalAssetId(node.assetId)) return;
+      const oldLocalAssetId = node.assetId;
+      const rec = await getLocalMediaRecord(oldLocalAssetId);
+      if (!rec) {
+        showToast('Chưa có tệp gốc trên thiết bị này để tải lên Google Drive.', 'warning');
+        return;
+      }
+      const cloudAssetId = generateCloudAssetId();
+      await saveLocalMediaBlob(cloudAssetId, rec.blob, {
+        name: node.name,
+        mime: node.mime || rec.mime || 'application/octet-stream',
+        projectId: activeMediaProjectId,
+      });
+
+      if (isCollabMode) {
+        const provider = collabProviderRef.current;
+        if (!provider) return;
+        const res = provider.importVfsFiles(
+          [
+            {
+              name: node.name,
+              relativePath: filePath,
+              content: '',
+              kind: node.kind || 'other',
+              mime: node.mime || rec.mime || 'application/octet-stream',
+              data: '',
+              size: node.size || rec.blob.size,
+              assetId: cloudAssetId,
+            },
+          ],
+          null
+        );
+        if (!res.ok) {
+          void deleteLocalMediaBlobs([cloudAssetId]);
+          showToast(res.error || 'Không thể cập nhật tệp nhóm.', 'warning');
+          return;
+        }
+        const latestNodes = provider.getVfsNodesSnapshot().nodes;
+        const nextState: VfsWorkspaceState = {
+          ...collabVfsWorkspaceRef.current,
+          nodes: latestNodes,
+        };
+        collabVfsWorkspaceRef.current = nextState;
+        setCollabVfsWorkspace(nextState);
+      } else {
+        const latest = vfsWorkspaceRef.current;
+        if (!latest.nodes[node.id]) return;
+        const nextState: VfsWorkspaceState = {
+          ...latest,
+          nodes: {
+            ...latest.nodes,
+            [node.id]: {
+              ...latest.nodes[node.id],
+              assetId: cloudAssetId,
+              data: '',
+              updatedAt: Date.now(),
+            },
+          },
+        };
+        commitVfsWorkspace(nextState);
+      }
+
+      launchCloudUploadTask({
+        assetId: cloudAssetId,
+        blob: rec.blob,
+        name: node.name,
+        mime: node.mime || rec.mime || 'application/octet-stream',
+        oldLocalAssetId,
+      });
+      showToast(`Đang tải "${node.name}" lên Google Drive...`, 'info');
+    },
+    [
+      isDriveConnected,
+      connectGoogleDrive,
+      activeMediaProjectId,
+      isCollabMode,
+      commitVfsWorkspace,
+      launchCloudUploadTask,
+      showToast,
+    ]
   );
 
   const handleVfsRenameNode = useCallback(
@@ -4407,8 +4947,51 @@ export default function App() {
           showToast('Đang kết nối đồng bộ dự án nhóm, vui lòng thử lại sau.', 'warning');
           return;
         }
+        const prevNodesSnapshot = collabVfsWorkspaceRef.current.nodes;
+        const deletedLocalAssetIds: string[] = [];
+        const deletedCloudAssetIds: string[] = [];
+        for (const tid of nodeIds) {
+          const target = prevNodesSnapshot[tid];
+          if (!target) continue;
+          if (isLocalAssetId(target.assetId) && target.assetId) {
+            deletedLocalAssetIds.push(target.assetId);
+          } else if (isCloudAssetId(target.assetId) && target.assetId) {
+            deletedCloudAssetIds.push(target.assetId);
+          }
+          if (target.type === 'folder') {
+            for (const descId of getFolderDescendantIds(prevNodesSnapshot, target.id)) {
+              const desc = prevNodesSnapshot[descId];
+              if (desc && isLocalAssetId(desc.assetId) && desc.assetId) {
+                deletedLocalAssetIds.push(desc.assetId);
+              } else if (desc && isCloudAssetId(desc.assetId) && desc.assetId) {
+                deletedCloudAssetIds.push(desc.assetId);
+              }
+            }
+          }
+        }
         const res = provider.deleteVfsNodes(nodeIds);
         if (res.deletedIds.length === 0) return;
+        const localCleanupIds = [...deletedLocalAssetIds, ...deletedCloudAssetIds];
+        if (localCleanupIds.length > 0) {
+          void deleteLocalMediaBlobs(localCleanupIds);
+        }
+        if (deletedCloudAssetIds.length > 0 && activeMediaProjectId) {
+          for (const cid of deletedCloudAssetIds) {
+            void deleteCloudMediaObject({
+              assetId: cid,
+              isCollab: true,
+              projectId: activeMediaProjectId,
+              confirmedByUser: true,
+            }).then((delRes) => {
+              if (!delRes.ok && isGDriveRealAssetId(cid) && delRes.error) {
+                showToast(delRes.error, 'warning');
+              }
+            });
+          }
+        }
+        if (mediaPreviewNodeId && res.deletedIds.includes(mediaPreviewNodeId)) {
+          setMediaPreviewNodeId(null);
+        }
 
         templateReplaceUndoRef.current = null;
         const latestNodes = provider.getVfsNodesSnapshot().nodes;
@@ -4444,13 +5027,48 @@ export default function App() {
       if (existingTargets.length === 0) return;
 
       const removedIds = new Set<string>();
+      const localIdsToDelete: string[] = [];
+      const cloudIdsToDelete: string[] = [];
       for (const target of existingTargets) {
         removedIds.add(target.id);
+        if (isLocalAssetId(target.assetId) && target.assetId) {
+          localIdsToDelete.push(target.assetId);
+        } else if (isCloudAssetId(target.assetId) && target.assetId) {
+          cloudIdsToDelete.push(target.assetId);
+        }
         if (target.type === 'folder') {
           for (const descId of getFolderDescendantIds(current.nodes, target.id)) {
             removedIds.add(descId);
+            const desc = current.nodes[descId];
+            if (desc && isLocalAssetId(desc.assetId) && desc.assetId) {
+              localIdsToDelete.push(desc.assetId);
+            } else if (desc && isCloudAssetId(desc.assetId) && desc.assetId) {
+              cloudIdsToDelete.push(desc.assetId);
+            }
           }
         }
+      }
+      const allLocalCleanup = [...localIdsToDelete, ...cloudIdsToDelete];
+      if (allLocalCleanup.length > 0) {
+        void deleteLocalMediaBlobs(allLocalCleanup);
+      }
+      if (cloudIdsToDelete.length > 0 && activeMediaProjectId) {
+        for (const cid of cloudIdsToDelete) {
+          void deleteCloudMediaObject({
+            assetId: cid,
+            isCollab: false,
+            userId: currentUser?.uid,
+            projectId: activeMediaProjectId,
+            confirmedByUser: true,
+          }).then((delRes) => {
+            if (!delRes.ok && isGDriveRealAssetId(cid) && delRes.error) {
+              showToast(delRes.error, 'warning');
+            }
+          });
+        }
+      }
+      if (mediaPreviewNodeId && removedIds.has(mediaPreviewNodeId)) {
+        setMediaPreviewNodeId(null);
       }
 
       hasGuestEditedVfsRef.current = true;
@@ -4511,6 +5129,9 @@ export default function App() {
     [
       isCollabMode,
       isEditorReadOnly,
+      activeMediaProjectId,
+      currentUser?.uid,
+      mediaPreviewNodeId,
       reconcileCollabVfsState,
       commitVfsWorkspace,
       scheduleVfsPreviewAndChecks,
@@ -4586,7 +5207,29 @@ export default function App() {
     try {
       let count = 0;
       if (isVfsMode) {
-        count = await exportVfsProjectToZip(activeVfsWorkspaceRef.current.nodes, projectTitle);
+        const missingCount = Object.values(activeVfsWorkspaceRef.current.nodes).filter(
+          (n) => n.type === 'file' && isLocalAssetId(n.assetId) && n.assetId && missingLocalAssetIds.has(n.assetId)
+        ).length;
+        const skippedCloudPaths: string[] = [];
+        count = await exportVfsProjectToZip(activeVfsWorkspaceRef.current.nodes, projectTitle, {
+          isCollab: isCollabMode,
+          userId: currentUser?.uid,
+          projectId: activeMediaProjectId,
+          onSkippedCloudAsset: (p) => skippedCloudPaths.push(p),
+        });
+        if (skippedCloudPaths.length > 0 || missingCount > 0) {
+          const parts: string[] = [];
+          if (missingCount > 0) {
+            parts.push(`${missingCount} tệp cục bộ chưa có trên thiết bị`);
+          }
+          if (skippedCloudPaths.length > 0) {
+            parts.push(
+              `${skippedCloudPaths.length} tệp Google Drive chưa tải được (hãy kết nối Google Drive để đưa vào .zip)`
+            );
+          }
+          showToast(`Đã xuất ${count} tệp vào .zip (bỏ qua ${parts.join(', ')}).`, 'warning');
+          return;
+        }
       } else {
         const live = getLiveCodes();
         count = await exportTabProjectToZip(live.html, live.css, live.js, projectTitle);
@@ -4598,7 +5241,18 @@ export default function App() {
     } finally {
       setIsExportingZip(false);
     }
-  }, [isExportingZip, isVfsMode, activeVfsWorkspaceRef, projectTitle, getLiveCodes, showToast]);
+  }, [
+    isExportingZip,
+    isVfsMode,
+    isCollabMode,
+    currentUser?.uid,
+    activeMediaProjectId,
+    activeVfsWorkspaceRef,
+    projectTitle,
+    getLiveCodes,
+    showToast,
+    missingLocalAssetIds,
+  ]);
 
   const handleToggleAutoLink = useCallback(() => {
     if (!isVfsMode || isCollabMode || isEditorReadOnly) return;
@@ -4838,16 +5492,57 @@ export default function App() {
           showToast(result.error || 'Tệp .zip không có dữ liệu hợp lệ.', 'warning');
           return;
         }
-        const items: ImportedVfsFileItem[] = result.files.map((f) => ({
-          name: f.path.split('/').pop() || f.path,
-          relativePath: f.path,
-          content: f.kind === 'text' ? f.content ?? '' : '',
-          kind: f.kind,
-          mime: f.mime,
-          data: f.data,
-          size: f.size,
-        }));
+        const items: ImportedVfsFileItem[] = [];
+        let localBlobCount = 0;
+        for (const f of result.files) {
+          let assetId: string | undefined;
+          let data = f.data;
+          if (f.blob) {
+            if (canUseCloudStorage && activeMediaProjectId) {
+              items.push({
+                name: f.path.split('/').pop() || f.path,
+                relativePath: f.path,
+                content: '',
+                kind: f.kind,
+                mime: f.mime,
+                data: '',
+                size: f.size,
+                blob: f.blob,
+              });
+              continue;
+            }
+            const localId = generateLocalAssetId();
+            const saveRes = await saveLocalMediaBlob(localId, f.blob, {
+              name: f.path.split('/').pop() || f.path,
+              mime: f.mime,
+              projectId: activeMediaProjectId,
+            });
+            if (!saveRes.ok) {
+              showToast(saveRes.error || `Không thể lưu cục bộ ${f.path}`, 'warning');
+              continue;
+            }
+            assetId = localId;
+            data = '';
+            localBlobCount += 1;
+          }
+          items.push({
+            name: f.path.split('/').pop() || f.path,
+            relativePath: f.path,
+            content: f.kind === 'text' ? f.content ?? '' : '',
+            kind: f.kind,
+            mime: f.mime,
+            data,
+            size: f.size,
+            ...(assetId ? { assetId } : {}),
+          });
+        }
         handleVfsImportFiles(items, null);
+        if (localBlobCount > 0) {
+          showToast(
+            `Đã lưu cục bộ ${localBlobCount} tệp media lớn từ gói .zip trên thiết bị này.`,
+            'info'
+          );
+        }
         if (result.skipped.length > 0) {
           showToast(
             `Đã bỏ qua ${result.skipped.length} mục không hợp lệ/quá giới hạn trong .zip`,
@@ -4859,7 +5554,70 @@ export default function App() {
         showToast('Không thể đọc tệp .zip này.', 'danger');
       }
     },
-    [handleVfsImportFiles, showToast]
+    [handleVfsImportFiles, showToast, canUseCloudStorage, activeMediaProjectId]
+  );
+
+  const handleInsertMediaSnippet = useCallback(
+    (snippet: string) => {
+      if (isEditorReadOnly) {
+        showToast('Bạn đang ở chế độ chỉ xem, không thể chèn mã.', 'warning');
+        return;
+      }
+      setShowCodeWhileViewingMedia(true);
+      if (isVfsMode) {
+        const ws = activeVfsWorkspaceRef.current;
+        const activeNode = ws.activeFileId ? ws.nodes[ws.activeFileId] : null;
+        if (!activeNode || activeNode.type !== 'file' || (activeNode.kind && activeNode.kind !== 'text')) {
+          const fallbackHtmlId = ws.activePreviewHtmlId || pickPrimaryHtmlFile(ws.nodes)?.id || null;
+          if (fallbackHtmlId && fallbackHtmlId !== ws.activeFileId) {
+            handleVfsSelectFile(fallbackHtmlId);
+          }
+        }
+      }
+      insertSnippetNonceRef.current += 1;
+      setInsertSnippetRequest({ snippet, nonce: insertSnippetNonceRef.current });
+      if (mobileTab === 'preview') setMobileTab('code');
+    },
+    [isEditorReadOnly, isVfsMode, activeVfsWorkspaceRef, handleVfsSelectFile, mobileTab, showToast]
+  );
+
+  const handleQuickInsertMedia = useCallback(
+    (node: VfsNode, filePath: string) => {
+      const ws = activeVfsWorkspaceRef.current;
+      const activeNode = ws.activeFileId ? ws.nodes[ws.activeFileId] : null;
+      const isTextEditorActive =
+        activeNode && activeNode.type === 'file' && (!activeNode.kind || activeNode.kind === 'text');
+      const targetHtmlNode = !isTextEditorActive
+        ? (ws.activePreviewHtmlId && ws.nodes[ws.activePreviewHtmlId]) || pickPrimaryHtmlFile(ws.nodes)
+        : activeNode;
+      const editorPath = targetHtmlNode ? getNodePath(ws.nodes, targetHtmlNode.id) : null;
+      const snippet = buildQuickMediaSnippet({
+        targetFilePath: filePath,
+        targetMime: node.mime,
+        activeEditorFilePath: editorPath,
+        activeEditorTab: activeTab,
+      });
+      handleInsertMediaSnippet(snippet);
+      showToast(`Đã chèn thẻ media cho "${node.name}".`, 'success');
+    },
+    [activeVfsWorkspaceRef, activeTab, handleInsertMediaSnippet, showToast]
+  );
+
+  const handleOpenInsertMediaModal = useCallback((node?: VfsNode) => {
+    setMediaInsertModalState({
+      isOpen: true,
+      initialNodeId: node?.id || null,
+    });
+  }, []);
+
+  const handleCopyMediaPath = useCallback(
+    (filePath: string) => {
+      navigator.clipboard
+        ?.writeText(filePath)
+        .then(() => showToast(`Đã sao chép đường dẫn: ${filePath}`, 'info'))
+        .catch(() => showToast('Không thể sao chép đường dẫn.', 'warning'));
+    },
+    [showToast]
   );
 
   const handleTriggerImportZip = useCallback(() => {
@@ -5132,6 +5890,8 @@ export default function App() {
 
   // Run manually (Auto-clears console & stale runtime errors on each run)
   const handleRun = useCallback(() => {
+    setMediaPreviewNodeId(null);
+    setShowCodeWhileViewingMedia(true);
     if (isVfsMode) {
       const current = activeVfsWorkspaceRef.current;
       const isEmpty = isVfsWorkspaceEmpty(current);
@@ -6165,6 +6925,19 @@ export default function App() {
     return `${window.location.origin}${window.location.pathname}?share=${currentUser.uid}&project=${activeProject.id}`;
   }, [currentUser, activeProject]);
 
+  const isCollabChatVisible =
+    !isLearningOpen &&
+    Boolean(activeCollabProject && currentUser && !isSharedView) &&
+    !viewport.isKeyboardOpen;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.collabChat = isCollabChatVisible ? 'visible' : 'hidden';
+    return () => {
+      delete document.documentElement.dataset.collabChat;
+    };
+  }, [isCollabChatVisible]);
+
   return (
     <>
       <BackgroundLayer isTestPatternActive={isTestPatternActive} />
@@ -6174,8 +6947,8 @@ export default function App() {
         isDesktop={isSplitDesktop}
         hasLeftActivityBar={!isLearningOpen && !isSharedView && isActivityBarVisible}
         hasMobileBottomNav={!isLearningOpen && !viewport.isKeyboardOpen}
-        isCollabStripVisible={!isLearningOpen && Boolean(activeCollabProject && currentUser && !isSharedView)}
-        isMobileRunVisible={!isLearningOpen && mobileTab === 'preview' && !viewport.isKeyboardOpen}
+        isCollabStripVisible={isCollabChatVisible}
+        isMobileRunVisible={false}
         hasSecondaryTopBar={isLearningOpen || !isSplitDesktop}
       />
 
@@ -6469,6 +7242,13 @@ export default function App() {
                 ? { flex: '1 1 0%', minWidth: 0, minHeight: 0 }
                 : expandedPane === 'preview'
                 ? { minWidth: 0, minHeight: 0 }
+                : mediaPreviewData && !showCodeWhileViewingMedia
+                ? {
+                    flex: '0 0 260px',
+                    minWidth: '220px',
+                    maxWidth: '300px',
+                    minHeight: 0,
+                  }
                 : {
                     flex: `0 0 ${splitRatio * 100}%`,
                     minWidth: layout === 'horizontal' ? (viewport.width < 1024 ? '190px' : '240px') : 0,
@@ -6511,7 +7291,7 @@ export default function App() {
               onToggleExpand={handleToggleExpandCode}
               focusNonce={editorFocusNonce}
               closeMenusNonce={closeMenusNonce}
-              projectScopeId={activeProject?.id || 'scratch'}
+              projectScopeId={activeMediaProjectId || 'scratch'}
               collabProjectId={activeCollabProject?.id}
               collabYDoc={collabProviderInstance?.ydoc ?? null}
               collabSyncReady={collabDocReady}
@@ -6565,15 +7345,32 @@ export default function App() {
               onVfsOpenZipImport={isVfsMode ? handleTriggerImportZip : undefined}
               getVfsReferenceCount={isVfsMode ? getVfsReferenceCount : undefined}
               issueCountsByFileId={isVfsMode ? issueCountsByFileId : undefined}
+              missingLocalAssetIds={missingLocalAssetIds}
+              onQuickInsertMedia={isVfsMode && !isEditorReadOnly ? handleQuickInsertMedia : undefined}
+              onOpenInsertMediaModal={isVfsMode && !isEditorReadOnly ? handleOpenInsertMediaModal : undefined}
+              onCopyMediaPath={isVfsMode ? handleCopyMediaPath : undefined}
+              insertSnippetRequest={insertSnippetRequest}
               autoLink={currentAutoLink}
               onToggleAutoLink={isVfsMode && !isCollabMode ? handleToggleAutoLink : undefined}
               onNoticeToast={(msg, variant) => showToast(msg, variant || 'info')}
               isExportingZip={isExportingZip}
+              treeOnlyMode={Boolean(
+                isSplitDesktop && !expandedPane && mediaPreviewData && !showCodeWhileViewingMedia
+              )}
+              activeMediaNodeId={mediaPreviewData?.node.id ?? null}
+              canUseCloudStorage={canUseCloudStorage}
             />
           </div>
 
           {/* Draggable Resizer (Desktop only in split view) */}
-          <div className={expandedPane !== null ? 'hidden' : 'hidden md:flex flex-shrink-0'}>
+          <div
+            className={
+              expandedPane !== null ||
+              (isSplitDesktop && mediaPreviewData && !showCodeWhileViewingMedia)
+                ? 'hidden'
+                : 'hidden md:flex flex-shrink-0'
+            }
+          >
             <Resizer layout={layout} theme={theme} onResize={handleResize} />
           </div>
 
@@ -6586,6 +7383,8 @@ export default function App() {
                 ? { flex: '0 0 auto', width: '100%', minWidth: 0, minHeight: 0 }
                 : expandedPane === 'preview'
                 ? { flex: '1 1 100%', minWidth: 0, minHeight: 0 }
+                : mediaPreviewData && !showCodeWhileViewingMedia
+                ? { flex: '1 1 auto', minWidth: 0, minHeight: 0 }
                 : {
                     flex: `0 0 ${(1 - splitRatio) * 100}%`,
                     minWidth: layout === 'horizontal' ? (viewport.width < 1024 ? '190px' : '240px') : 0,
@@ -6615,7 +7414,7 @@ export default function App() {
               onRefresh={handleRun}
               refreshTrigger={refreshTrigger}
               consoleMessages={consoleMessages}
-              staticIssues={staticIssues}
+              staticIssues={mergedStaticIssues}
               onRuntimeMessage={handleRuntimeMessage}
               onClearConsole={() => setConsoleMessages([])}
               onJumpToLocation={handleJumpToLocation}
@@ -6642,28 +7441,23 @@ export default function App() {
               isExpanded={expandedPane === 'preview'}
               onToggleExpand={handleToggleExpandPreview}
               isPreviewBodyHidden={isSplitDesktop && expandedPane === 'code'}
+              mediaPreview={mediaPreviewData}
+              mediaProjectId={activeMediaProjectId}
+              mediaUserId={currentUser?.uid}
+              mediaIsReadOnly={isEditorReadOnly}
+              mediaCanSyncToCloud={canUseCloudStorage}
+              onExitMediaPreview={() => {
+                setMediaPreviewNodeId(null);
+                setShowCodeWhileViewingMedia(true);
+              }}
+              onSyncLocalToCloud={handleSyncLocalMediaToCloud}
+              onQuickInsertMedia={isVfsMode && !isEditorReadOnly ? handleQuickInsertMedia : undefined}
+              onOpenInsertMediaModal={isVfsMode && !isEditorReadOnly ? handleOpenInsertMediaModal : undefined}
+              onCopyMediaPath={isVfsMode ? handleCopyMediaPath : undefined}
             />
           </div>
 
-          {/* Floating Run Button on Mobile Preview */}
-          {mobileTab === 'preview' && !viewport.isKeyboardOpen && (
-            <button
-              onClick={handleRun}
-              className="md:hidden fixed bottom-[calc(4.5rem+var(--safe-bottom))] right-[calc(1rem+var(--safe-right))] z-40 w-12 h-12 rounded-full bg-success hover:opacity-95 text-white shadow-[var(--shadow-elevated)] flex items-center justify-center active:scale-95 transition-all focus:outline-none cursor-pointer"
-              title="Chạy lại mã"
-              aria-label="Chạy lại mã"
-            >
-              <Play className="w-5 h-5 fill-current ml-0.5" strokeWidth={1.5} />
-            </button>
-          )}
         </div>
-
-        {/* Mobile credit strip above mobile bottom nav */}
-        {!viewport.isKeyboardOpen && (
-          <div className="md:hidden order-2 h-6 px-3 bg-elevated/90 glass-panel border-t border-subtle flex items-center justify-center text-[11px] text-muted select-none flex-shrink-0">
-            <span className="truncate">Được tạo bởi tổ 4 — 12C6 — 2024-2027</span>
-          </div>
-        )}
       </div>
       </div>
 
@@ -7185,12 +7979,22 @@ export default function App() {
         }}
         getSingleHtmlCode={
           isVfsMode
-            ? () =>
-                buildSingleFileHtmlExport(
+            ? () => {
+                const hasLocalMedia = Object.values(activeVfsWorkspaceRef.current.nodes).some(
+                  (n) => n.type === 'file' && isLocalAssetId(n.assetId)
+                );
+                if (hasLocalMedia) {
+                  showToast(
+                    'Dự án có tệp media lớn lưu cục bộ — hãy chọn "Xuất ZIP" để giữ nguyên ảnh, GIF, âm thanh và video.',
+                    'info'
+                  );
+                }
+                return buildSingleFileHtmlExport(
                   activeVfsWorkspaceRef.current.nodes,
                   activeVfsWorkspaceRef.current.entry || 'index.html',
                   currentAutoLink
-                )
+                );
+              }
             : undefined
         }
         onExportZip={handleExportZip}
@@ -7317,7 +8121,42 @@ export default function App() {
           onSendMessage={handleSendChatMessage}
           onDeleteMessage={handleDeleteChatMessage}
           isKeyboardOpen={viewport.isKeyboardOpen}
-          liftAboveMobileRun={mobileTab === 'preview' && !isSplitDesktop}
+          liftAboveMobileRun={false}
+        />
+      )}
+
+      {/* Media Insert Modal */}
+      {isVfsMode && (
+        <MediaInsertModal
+          isOpen={mediaInsertModalState.isOpen}
+          onClose={() => setMediaInsertModalState((prev) => ({ ...prev, isOpen: false }))}
+          nodes={activeVfsWorkspace.nodes}
+          initialSelectedNodeId={mediaInsertModalState.initialNodeId}
+          activeEditorFilePath={(() => {
+            const activeNode = activeVfsWorkspace.activeFileId
+              ? activeVfsWorkspace.nodes[activeVfsWorkspace.activeFileId]
+              : null;
+            if (activeNode && activeNode.type === 'file' && (!activeNode.kind || activeNode.kind === 'text')) {
+              return getNodePath(activeVfsWorkspace.nodes, activeNode.id);
+            }
+            const fallbackHtml =
+              (activeVfsWorkspace.activePreviewHtmlId &&
+                activeVfsWorkspace.nodes[activeVfsWorkspace.activePreviewHtmlId]) ||
+              pickPrimaryHtmlFile(activeVfsWorkspace.nodes);
+            return fallbackHtml ? getNodePath(activeVfsWorkspace.nodes, fallbackHtml.id) : null;
+          })()}
+          activeEditorTab={activeTab}
+          projectId={activeMediaProjectId}
+          userId={currentUser?.uid}
+          isCollabMode={isCollabMode}
+          canUseCloudStorage={canUseCloudStorage}
+          missingLocalAssetIds={missingLocalAssetIds}
+          onInsertSnippet={(snippet) => {
+            handleInsertMediaSnippet(snippet);
+            showToast('Đã chèn thẻ media vào mã nguồn.', 'success');
+          }}
+          onImportFiles={handleVfsImportFiles}
+          onNoticeToast={(msg, variant) => showToast(msg, variant || 'info')}
         />
       )}
 

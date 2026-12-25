@@ -118,9 +118,9 @@ export const LessonSidebar: React.FC<LessonSidebarProps> = ({
 
           return (
             <div key={topic} className="space-y-1.5">
-              <div className="px-2 text-[11px] font-bold text-muted uppercase tracking-wider flex items-center justify-between">
+              <div className="px-2 text-xs font-semibold text-muted flex items-center justify-between gap-2">
                 <span>{topic}</span>
-                <span className="text-[10px] text-muted font-mono font-normal">
+                <span className="text-[11px] text-muted font-mono font-normal flex-shrink-0">
                   ({topicLessons.length})
                 </span>
               </div>
@@ -137,27 +137,27 @@ export const LessonSidebar: React.FC<LessonSidebarProps> = ({
                       type="button"
                       onClick={() => handleLessonPick(l.id)}
                       title={displayTitle}
-                      className={`touch-target-h w-full text-left px-3 py-2 rounded-[var(--radius-sm)] text-xs transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
+                      className={`touch-target-h w-full text-left px-3 py-2 rounded-[var(--radius-sm)] text-xs transition-colors flex items-center justify-between gap-2.5 cursor-pointer ${
                         isActive
                           ? 'bg-accent text-[var(--text-on-accent)] font-semibold shadow-xs'
                           : 'bg-panel hover:bg-hover text-secondary hover:text-primary border border-subtle'
                       }`}
                     >
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-start gap-2 min-w-0">
                         {isDone ? (
                           <CheckCircle2
-                            className={`w-4 h-4 flex-shrink-0 ${
+                            className={`w-4 h-4 flex-shrink-0 mt-0.5 ${
                               isActive ? 'text-[var(--text-on-accent)]' : 'text-success'
                             }`}
                           />
                         ) : (
                           <Circle
-                            className={`w-3.5 h-3.5 flex-shrink-0 ${
+                            className={`w-3.5 h-3.5 flex-shrink-0 mt-0.5 ${
                               isActive ? 'text-[var(--text-on-accent)] opacity-70' : 'text-muted'
                             }`}
                           />
                         )}
-                        <span className="truncate">{displayTitle}</span>
+                        <span className="line-clamp-2 leading-snug break-words">{displayTitle}</span>
                       </div>
 
                       <ChevronRight
@@ -192,7 +192,7 @@ export const LessonSidebar: React.FC<LessonSidebarProps> = ({
           className="touch-target-h flex-1 min-w-0 flex items-center gap-2 text-xs font-semibold text-primary bg-elevated px-3 py-1.5 rounded-[var(--radius-sm)] border border-default cursor-pointer"
         >
           {isMobileOpen ? <X className="w-4 h-4 flex-shrink-0" /> : <Menu className="w-4 h-4 flex-shrink-0" />}
-          <span className="truncate">
+          <span className="line-clamp-2 leading-snug text-left">
             {activeLesson ? `Bài ${activeLesson.order}: ${activeLesson.title}` : 'Danh sách bài học'}
           </span>
         </button>

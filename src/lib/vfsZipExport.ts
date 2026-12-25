@@ -1,6 +1,14 @@
 import JSZip from 'jszip';
 import { VfsNode } from '../types';
 import { base64ToBytes, vfsNodesToProjectFiles } from './projectFileRules';
+import { getLocalMediaRecord, isLocalAssetId } from './localMediaStorage';
+import {
+  isCloudAssetId,
+  isFirebaseStorageDownloadUrl,
+  isGDriveAssetId,
+  resolveCloudMediaBlob,
+  resolveCloudMediaUrl,
+} from './cloudMediaStorage';
 import { resolveProject } from './resolveProject';
 import { getNodePath } from './vfsUtils';
 
@@ -46,7 +54,13 @@ Lưu ý:
 export async function exportVfsProjectToZip(
   nodes: Record<string, VfsNode>,
   projectTitle: string,
-  options?: { entryPath?: string }
+  options?: {
+    entryPath?: string;
+    isCollab?: boolean;
+    userId?: string;
+    projectId?: string;
+    onSkippedCloudAsset?: (filePath: string) => void;
+  }
 ): Promise<number> {
   const zip = new JSZip();
   const entries = Object.values(nodes);
@@ -70,12 +84,60 @@ export async function exportVfsProjectToZip(
       if (filePath.toLowerCase() === 'readme.txt') {
         hasReadme = true;
       }
-      if (node.kind && node.kind !== 'text' && node.data) {
-        zip.file(filePath, base64ToBytes(node.data), { binary: true });
+      if (node.kind && node.kind !== 'text') {
+        if (isCloudAssetId(node.assetId) && node.assetId) {
+          let blobToWrite: Blob | null = null;
+          const localBackup = await getLocalMediaRecord(node.assetId);
+          if (localBackup?.blob) {
+            blobToWrite = localBackup.blob;
+          } else if (isGDriveAssetId(node.assetId)) {
+            blobToWrite = await resolveCloudMediaBlob({
+              assetId: node.assetId,
+              projectId: options?.projectId,
+            });
+          } else {
+            const url = await resolveCloudMediaUrl({
+              assetId: node.assetId,
+              inlineDataUrl: isFirebaseStorageDownloadUrl(node.data) ? node.data : null,
+              isCollab: Boolean(options?.isCollab),
+              userId: options?.userId,
+              projectId: options?.projectId,
+            });
+            if (url) {
+              try {
+                const resp = await fetch(url);
+                if (resp.ok) {
+                  blobToWrite = await resp.blob();
+                }
+              } catch {
+                // Bỏ qua lỗi CORS nếu tệp legacy không cho tải trực tiếp
+              }
+            }
+          }
+          if (blobToWrite) {
+            zip.file(filePath, blobToWrite, { binary: true });
+            fileCount++;
+          } else {
+            options?.onSkippedCloudAsset?.(filePath);
+          }
+          continue;
+        }
+        if (isLocalAssetId(node.assetId)) {
+          const rec = await getLocalMediaRecord(node.assetId!);
+          if (rec?.blob) {
+            zip.file(filePath, rec.blob, { binary: true });
+            fileCount++;
+          }
+          continue;
+        }
+        if (node.data && !isFirebaseStorageDownloadUrl(node.data)) {
+          zip.file(filePath, base64ToBytes(node.data), { binary: true });
+          fileCount++;
+        }
       } else {
         zip.file(filePath, node.content ?? '');
+        fileCount++;
       }
-      fileCount++;
     }
   }
 

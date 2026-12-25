@@ -836,6 +836,22 @@ html.keyboard-open .editor-keyboard-hide {
   }
 }
 
+/* Coordinated floating Toast offsets so it never covers bottom nav, chat strip, or keyboard */
+:root {
+  --toast-bottom-mobile: calc(4.25rem + var(--safe-bottom));
+  --toast-bottom-desktop: calc(2rem + var(--safe-bottom));
+}
+
+html[data-collab-chat="visible"] {
+  --toast-bottom-mobile: calc(7.75rem + var(--safe-bottom));
+  --toast-bottom-desktop: calc(3.75rem + var(--safe-bottom));
+}
+
+html.keyboard-open {
+  --toast-bottom-mobile: calc(1rem + var(--safe-bottom));
+  --toast-bottom-desktop: calc(1rem + var(--safe-bottom));
+}
+
 /* ============================================================================
    TIME-LAPSE REPLAY VIRTUALIZED VIEWER (STAGE 2)
    ============================================================================ */

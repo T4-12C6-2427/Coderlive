@@ -630,7 +630,7 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                                       onSelectCollabProject?.(cp);
                                       onClose();
                                     }}
-                                    className="touch-target-h text-xs font-semibold text-primary hover:text-accent truncate text-left transition-colors cursor-pointer min-w-0 max-w-full"
+                                    className="touch-target-h text-xs font-semibold text-primary hover:text-accent line-clamp-2 leading-snug break-words text-left transition-colors cursor-pointer min-w-0 max-w-full"
                                     title={cp.title}
                                   >
                                     {cp.title}
@@ -653,7 +653,7 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                                 </div>
 
                                 <p
-                                  className="text-[11px] text-secondary truncate mt-0.5"
+                                  className="text-[11px] text-secondary line-clamp-2 leading-relaxed break-words mt-0.5"
                                   title={cp.description || 'Chưa có mô tả'}
                                 >
                                   {cp.description || (
@@ -665,11 +665,11 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
 
                                 {/* Languages + Member Avatars */}
                                 <div className="flex items-center justify-between gap-2 mt-1.5">
-                                  <div className="flex items-center gap-1">
+                                  <div className="flex items-center gap-1 flex-wrap">
                                     {projectLanguages.map((lang) => (
                                       <span
                                         key={lang}
-                                        className={`text-[9px] font-bold px-1.5 py-0.2 rounded border select-none ${
+                                        className={`text-[11px] font-semibold px-1.5 py-0.5 rounded-[var(--radius-xs)] border select-none ${
                                           lang === 'html'
                                             ? 'bg-accent-soft text-accent border-[var(--accent-base)]/30'
                                             : lang === 'css'
@@ -973,7 +973,7 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                                     onSelectProject(p);
                                     onClose();
                                   }}
-                                  className="touch-target-h text-xs font-semibold text-primary hover:text-accent truncate text-left transition-colors cursor-pointer min-w-0"
+                                  className="touch-target-h text-xs font-semibold text-primary hover:text-accent line-clamp-2 leading-snug break-words text-left transition-colors cursor-pointer min-w-0"
                                   title={p.title}
                                 >
                                   {p.title}
@@ -994,7 +994,7 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                               </div>
 
                               <p
-                                className="text-[11px] text-secondary truncate mt-0.5"
+                                className="text-[11px] text-secondary line-clamp-2 leading-relaxed break-words mt-0.5"
                                 title={p.description ? p.description : 'Chưa có mô tả'}
                               >
                                 {p.description || (
@@ -1002,11 +1002,11 @@ export const ProjectsPanel: React.FC<ProjectsPanelProps> = ({
                                 )}
                               </p>
 
-                              <div className="flex items-center gap-1 mt-1.5">
+                              <div className="flex items-center gap-1 flex-wrap mt-1.5">
                                 {projectLanguages.map((lang) => (
                                   <span
                                     key={lang}
-                                    className={`text-[9px] font-bold px-1.5 py-0.2 rounded border select-none ${
+                                    className={`text-[11px] font-semibold px-1.5 py-0.5 rounded-[var(--radius-xs)] border select-none ${
                                       lang === 'html'
                                         ? 'bg-accent-soft text-accent border-[var(--accent-base)]/30'
                                         : lang === 'css'

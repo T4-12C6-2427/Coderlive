@@ -774,15 +774,15 @@ export const PersonalizationDrawer: React.FC<PersonalizationDrawerProps> = ({
               <Palette className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm sm:text-base font-bold text-primary truncate">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <h2 className="text-sm sm:text-base font-bold text-primary line-clamp-2 leading-snug">
                   Cá nhân hóa giao diện
                 </h2>
-                <span className="hidden sm:inline-block text-[11px] font-mono text-muted">
+                <span className="hidden sm:inline-block text-[11px] font-mono text-muted whitespace-nowrap">
                   • {THEME_PRESETS.length} mẫu giao diện
                 </span>
               </div>
-              <p className="text-xs text-muted truncate hidden sm:block">
+              <p className="text-xs text-muted line-clamp-2 leading-snug hidden sm:block mt-0.5">
                 Tùy biến màu sắc, phông chữ, họa tiết hoa văn và hiệu ứng trực tiếp
               </p>
             </div>

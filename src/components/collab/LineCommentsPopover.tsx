@@ -189,7 +189,8 @@ export const LineCommentsPopover: React.FC<LineCommentsPopoverProps> = ({
           : {
               position: 'fixed',
               top: `${computedTop}px`,
-              left: 'max(12px, min(calc(100vw - 372px), 104px))',
+              right: 'calc(16px + var(--safe-right))',
+              left: 'auto',
               zIndex: 99985,
             }
       }
@@ -208,7 +209,7 @@ export const LineCommentsPopover: React.FC<LineCommentsPopoverProps> = ({
       <div className="px-3 py-2 bg-panel border-b border-subtle flex items-center justify-between gap-2 flex-shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <MessageSquare className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />
-          <span className="font-semibold text-primary truncate whitespace-nowrap">
+          <span className="font-semibold text-primary line-clamp-2 leading-snug break-words">
             {viewMode === 'line'
               ? `Bình luận · Dòng ${selectedLine}`
               : `Bình luận tab ${activeTab.toUpperCase()}`}

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, ReactNode } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore, ReactNode } from 'react';
 import {
   User,
   onAuthStateChanged,
@@ -6,9 +6,11 @@ import {
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  GoogleAuthProvider,
   linkWithPopup,
   unlink,
   reauthenticateWithCredential,
+  reauthenticateWithPopup,
   EmailAuthProvider,
   updatePassword,
   updateProfile,
@@ -17,6 +19,12 @@ import {
   sendPasswordResetEmail,
 } from 'firebase/auth';
 import { auth, googleProvider, isFirebaseAvailable, isFirebaseConfigValid } from '../lib/firebase';
+import {
+  clearDriveAccessToken,
+  getDriveAuthSnapshot,
+  setDriveAccessToken,
+  subscribeDriveAuth,
+} from '../lib/googleDriveMedia';
 import { ensureUserDocument, retryEnsureUserDocumentInBackground } from '../services/userService';
 import {
   getPasswordProviderEmail,
@@ -44,6 +52,10 @@ interface AuthContextType {
   loading: boolean;
   isFirebaseAvailable: boolean;
   isFirebaseConfigValid: boolean;
+  isDriveConnected: boolean;
+  driveEmail: string | null;
+  connectGoogleDrive: () => Promise<string | null>;
+  disconnectGoogleDrive: () => void;
   loginWithGoogle: () => Promise<SignUpResult>;
   signupWithUsername: (username: string, password: string) => Promise<SignUpResult>;
   signupWithEmail: (email: string, password: string) => Promise<SignUpResult>;
@@ -173,6 +185,12 @@ function createAuthError(code: string, message?: string): Error & { code: string
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const prevUidRef = useRef<string | null>(null);
+  const driveAuth = useSyncExternalStore(
+    subscribeDriveAuth,
+    getDriveAuthSnapshot,
+    getDriveAuthSnapshot
+  );
 
   useEffect(() => {
     if (!auth || !isFirebaseAvailable) {
@@ -184,6 +202,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     getRedirectResult(auth)
       .then(async (result) => {
         if (result?.user) {
+          const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+          if (oauthCred?.accessToken) {
+            setDriveAccessToken(oauthCred.accessToken, result.user.email || null);
+          }
           setCurrentUser(result.user);
           try {
             await ensureUserDocument(result.user);
@@ -199,6 +221,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       });
 
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      const nextUid = user?.uid || null;
+      if (!user || (prevUidRef.current && prevUidRef.current !== nextUid)) {
+        clearDriveAccessToken();
+      }
+      prevUidRef.current = nextUid;
       setCurrentUser(user);
       setLoading(false);
 
@@ -215,6 +242,54 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
     return () => unsubscribe();
   }, []);
+
+  const connectGoogleDrive = async (): Promise<string | null> => {
+    if (!auth) {
+      throw new Error('Firebase chưa sẵn sàng');
+    }
+
+    const existing = auth.currentUser;
+    const hasGoogleProvider = Boolean(
+      existing?.providerData?.some((p) => p.providerId === 'google.com')
+    );
+
+    let result;
+    if (existing && hasGoogleProvider) {
+      result = await reauthenticateWithPopup(existing, googleProvider);
+    } else if (existing) {
+      try {
+        result = await linkWithPopup(existing, googleProvider);
+      } catch (linkErr: any) {
+        const code = linkErr?.code || '';
+        if (code === 'auth/provider-already-linked') {
+          result = await reauthenticateWithPopup(existing, googleProvider);
+        } else {
+          throw linkErr;
+        }
+      }
+    } else {
+      result = await signInWithPopup(auth, googleProvider);
+      try {
+        await ensureUserDocument(result.user);
+      } catch {
+        retryEnsureUserDocumentInBackground(result.user);
+      }
+    }
+
+    const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+    const accessToken = oauthCred?.accessToken || null;
+    if (accessToken) {
+      setDriveAccessToken(accessToken, result.user?.email || existing?.email || null);
+    }
+    if (result.user) {
+      setCurrentUser(cloneAuthUser(result.user));
+    }
+    return accessToken;
+  };
+
+  const disconnectGoogleDrive = () => {
+    clearDriveAccessToken();
+  };
 
   const loginWithGoogle = async (): Promise<SignUpResult> => {
     if (!auth) {
@@ -239,6 +314,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         console.warn('[Auth:google] Đăng nhập Google không thành công:', code, err?.message);
       }
       throw err;
+    }
+
+    const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+    if (oauthCred?.accessToken) {
+      setDriveAccessToken(oauthCred.accessToken, cred.user.email || null);
     }
 
     let syncPending = false;
@@ -418,6 +498,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
 
     const result = await linkWithPopup(auth.currentUser, googleProvider);
+    const oauthCred = GoogleAuthProvider.credentialFromResult(result);
+    if (oauthCred?.accessToken) {
+      setDriveAccessToken(oauthCred.accessToken, result.user.email || null);
+    }
     const googleInfo = result.user.providerData.find((p) => p.providerId === 'google.com');
 
     if (!result.user.photoURL && googleInfo?.photoURL) {
@@ -491,6 +575,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const logout = async () => {
+    clearDriveAccessToken();
     if (!auth) return;
     try {
       await signOut(auth);
@@ -547,6 +632,10 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     loading,
     isFirebaseAvailable,
     isFirebaseConfigValid,
+    isDriveConnected: driveAuth.isConnected,
+    driveEmail: driveAuth.email,
+    connectGoogleDrive,
+    disconnectGoogleDrive,
     loginWithGoogle,
     signupWithUsername,
     signupWithEmail,

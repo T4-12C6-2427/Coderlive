@@ -161,15 +161,15 @@ export const CollabChatStrip: React.FC<CollabChatStripProps> = ({
       : 'right-[calc(12px+var(--safe-right))]';
 
   return (
-    <div className={`fixed ${mobileBottomClass} ${mobileRightClass} z-40 flex flex-col items-end select-none transition-all duration-150`}>
+    <div className={`fixed ${mobileBottomClass} ${mobileRightClass} z-40 flex flex-col items-end select-none transition-[bottom,right,transform,opacity] duration-150`}>
       {isExpanded ? (
         <section
           aria-label="Khung trò chuyện nhóm"
           className={`w-[320px] max-w-[calc(100vw-24px-var(--safe-left)-var(--safe-right))] ${
             isKeyboardOpen
-              ? 'h-[min(280px,calc(var(--app-height,100dvh)-64px-var(--safe-top)-var(--safe-bottom)))]'
-              : 'h-[min(340px,calc(var(--app-height,100dvh)-148px-var(--safe-top)-var(--safe-bottom)))]'
-          } md:h-[min(340px,calc(var(--app-height,100dvh)-96px-var(--safe-top)-var(--safe-bottom)))] bg-elevated border border-default rounded-[var(--radius-md)] shadow-[var(--shadow-overlay)] flex flex-col overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-150`}
+              ? 'h-[min(260px,calc(var(--app-height,100dvh)-96px-var(--safe-top)-var(--safe-bottom)))]'
+              : 'h-[min(320px,calc(var(--app-height,100dvh)-168px-var(--safe-top)-var(--safe-bottom)))]'
+          } md:h-[min(340px,calc(var(--app-height,100dvh)-112px-var(--safe-top)-var(--safe-bottom)))] bg-elevated border border-default rounded-[var(--radius-md)] shadow-[var(--shadow-overlay)] flex flex-col overflow-hidden animate-in fade-in slide-in-from-bottom-2 duration-150`}
         >
           {/* Chat Header */}
           <div className="min-h-[36px] px-3 py-1 bg-panel border-b border-subtle flex items-center justify-between gap-2 flex-shrink-0">
@@ -178,7 +178,7 @@ export const CollabChatStrip: React.FC<CollabChatStripProps> = ({
               <span className="text-xs font-semibold text-primary truncate">
                 Trò chuyện nhóm
               </span>
-              <span className="text-[10px] font-mono text-muted flex-shrink-0">
+              <span className="text-[11px] font-mono text-muted flex-shrink-0">
                 ({messages.length})
               </span>
             </div>
@@ -235,10 +235,10 @@ export const CollabChatStrip: React.FC<CollabChatStripProps> = ({
                     key={msg.id}
                     className={`flex flex-col ${isSelf ? 'items-end' : 'items-start'} group`}
                   >
-                    <div className="flex items-center gap-1.5 mb-0.5 px-1 text-[10px] text-muted">
+                    <div className="flex items-center gap-1.5 mb-0.5 px-1 text-[11px] text-muted">
                       {!isSelf && (
                         <span
-                          className="w-3.5 h-3.5 rounded-full inline-flex items-center justify-center text-[8px] font-bold flex-shrink-0"
+                          className="w-4 h-4 rounded-full inline-flex items-center justify-center text-[9px] font-bold flex-shrink-0"
                           style={{
                             backgroundColor: msg.authorColor,
                             color: contrastColor,
@@ -315,12 +315,12 @@ export const CollabChatStrip: React.FC<CollabChatStripProps> = ({
               ? `Mở trò chuyện nhóm (${unreadCount} tin nhắn chưa đọc)`
               : 'Mở trò chuyện nhóm'
           }
-          className="touch-target-h h-8 px-3 rounded-full bg-elevated hover:bg-panel border border-default hover:border-[var(--accent-base)] shadow-[var(--shadow-elevated)] text-xs font-medium text-primary flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
+          className="touch-target-h h-9 px-3.5 rounded-full bg-elevated hover:bg-panel border border-default hover:border-[var(--accent-base)] shadow-[var(--shadow-elevated)] text-xs font-medium text-primary flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap focus-visible:ring-2 focus-visible:ring-[var(--accent-base)] focus-visible:outline-none"
         >
           <MessageCircle className="w-3.5 h-3.5 text-accent" strokeWidth={1.75} />
           <span>Trò chuyện</span>
           {unreadCount > 0 && (
-            <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-accent-on text-[10px] font-bold flex items-center justify-center tabular-nums">
+            <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-accent text-accent-on text-[11px] font-bold flex items-center justify-center tabular-nums">
               {unreadCount > 9 ? '9+' : unreadCount}
             </span>
           )}

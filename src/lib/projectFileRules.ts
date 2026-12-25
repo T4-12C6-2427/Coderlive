@@ -62,10 +62,20 @@ const MEDIA_OTHER_EXTENSIONS: Record<string, string> = {
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
   ogg: 'audio/ogg',
+  opus: 'audio/ogg',
   m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
   mp4: 'video/mp4',
+  m4v: 'video/x-m4v',
   webm: 'video/webm',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
 };
+
+export function getCloudBinaryThresholdBytes(isTeamProject = false): number {
+  return isTeamProject ? PROJECT_LIMITS.MAX_TEAM_BINARY_BYTES : PROJECT_LIMITS.MAX_BINARY_BYTES;
+}
 
 export function getExtensionLower(pathOrName: string): string {
   const base = (pathOrName || '').split('/').pop() || '';

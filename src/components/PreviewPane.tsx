@@ -33,11 +33,13 @@ import {
   EditorTab,
   CollabPreviewSyncState,
   LayoutMode,
+  VfsNode,
 } from '../types';
 import { useTheme } from '../contexts/ThemeContext';
 import { useIsMobile, useIsTouch } from '../hooks/useViewport';
 import { usePreviewInspector } from '../hooks/usePreviewInspector';
 import { DomTreePanel } from './DomTreePanel';
+import { FileBinaryViewer } from './FileBinaryViewer';
 import {
   PreviewSourceMap,
   isExtensionOrHostUrl,
@@ -93,6 +95,17 @@ interface PreviewPaneProps {
   isExpanded?: boolean;
   onToggleExpand?: () => void;
   isPreviewBodyHidden?: boolean;
+  // Right-pane full media viewer
+  mediaPreview?: { node: VfsNode; filePath: string } | null;
+  mediaProjectId?: string;
+  mediaUserId?: string;
+  mediaIsReadOnly?: boolean;
+  mediaCanSyncToCloud?: boolean;
+  onExitMediaPreview?: () => void;
+  onSyncLocalToCloud?: (node: VfsNode, filePath: string) => void;
+  onQuickInsertMedia?: (node: VfsNode, filePath: string) => void;
+  onOpenInsertMediaModal?: (node: VfsNode, filePath: string) => void;
+  onCopyMediaPath?: (filePath: string) => void;
 }
 
 function formatLocationLabel(
@@ -152,6 +165,16 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
   isExpanded = false,
   onToggleExpand,
   isPreviewBodyHidden = false,
+  mediaPreview = null,
+  mediaProjectId,
+  mediaUserId,
+  mediaIsReadOnly = false,
+  mediaCanSyncToCloud = false,
+  onExitMediaPreview,
+  onSyncLocalToCloud,
+  onQuickInsertMedia,
+  onOpenInsertMediaModal,
+  onCopyMediaPath,
 }) => {
   const { settings } = useTheme();
   const isTouch = useIsTouch();
@@ -664,6 +687,31 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
     ? formatLocationLabel(latestError.tab, latestError.line, latestError.col, latestError.filePath)
     : null;
 
+  if (mediaPreview && !isPreviewBodyHidden) {
+    return (
+      <div
+        ref={rootRef}
+        className="flex flex-col w-full h-full overflow-hidden relative bg-panel text-primary"
+      >
+        <FileBinaryViewer
+          node={mediaPreview.node}
+          filePath={mediaPreview.filePath}
+          projectId={mediaProjectId}
+          userId={mediaUserId}
+          isCollabMode={isCollabMode}
+          isReadOnly={mediaIsReadOnly}
+          canSyncToCloud={mediaCanSyncToCloud}
+          onBackToPreview={onExitMediaPreview}
+          onSyncLocalToCloud={onSyncLocalToCloud}
+          onQuickInsert={onQuickInsertMedia}
+          onOpenInsertModal={onOpenInsertMediaModal}
+          onCopyPath={onCopyMediaPath}
+          onNoticeToast={onNoticeToast}
+        />
+      </div>
+    );
+  }
+
   return (
     <div
       ref={rootRef}
@@ -731,7 +779,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                 </button>
               )}
               <div
-                className="flex items-center gap-1 px-2 sm:px-1.5 min-h-[36px] sm:min-h-0 sm:py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel min-w-0 flex-1 sm:flex-initial sm:max-w-[190px]"
+                className="flex items-center gap-1 px-2 sm:px-1.5 min-h-[36px] sm:min-h-0 sm:py-0.5 rounded-[var(--radius-xs)] border border-default bg-panel min-w-[116px] flex-1 sm:flex-initial sm:max-w-[220px]"
                 title={activeHtmlPath ? `/${activeHtmlPath}` : 'Chọn trang HTML'}
               >
                 <FileCode2 className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-accent flex-shrink-0" strokeWidth={1.75} />
@@ -758,7 +806,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                       ? 'Đang bật: xem trước tự chuyển khi bạn mở tệp HTML khác'
                       : 'Đang tắt: giữ cố định trang xem trước hiện tại'
                   }
-                  className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-medium whitespace-nowrap cursor-pointer flex-shrink-0 transition-colors ${
+                  className={`hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[11px] font-medium whitespace-nowrap cursor-pointer flex-shrink-0 transition-colors ${
                     previewFollowsActiveFile
                       ? 'bg-accent-soft text-accent border-[var(--accent-base)]/40'
                       : 'bg-panel text-muted border-default hover:text-primary'
@@ -985,14 +1033,14 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                 setIsConsoleOpen(true);
               }
             }}
-            className="flex items-center gap-2 overflow-hidden cursor-pointer flex-1 min-w-0 text-left"
+            className="flex items-start gap-2 cursor-pointer flex-1 min-w-0 text-left"
           >
-            <AlertCircle className="w-4 h-4 text-danger flex-shrink-0" />
-            <div className="truncate min-w-0">
+            <AlertCircle className="w-4 h-4 text-danger flex-shrink-0 mt-0.5" />
+            <div className="min-w-0 break-words leading-snug">
               <span className="font-semibold text-danger">Lỗi: </span>
               <span>{latestError.message}</span>
               {latestErrorLocation && (
-                <span className="ml-1.5 text-danger font-mono underline">
+                <span className="ml-1.5 text-danger font-mono underline whitespace-nowrap">
                   ({latestErrorLocation})
                 </span>
               )}
@@ -1023,6 +1071,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
               type="button"
               onClick={() => handleOpenTab('console')}
               aria-expanded={isConsoleOpen && drawerTab === 'console'}
+              aria-label="Bảng điều khiển (Console)"
               className={`touch-target-h flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-xs)] text-xs font-medium transition-colors cursor-pointer whitespace-nowrap flex-shrink-0 ${
                 isConsoleOpen && drawerTab === 'console'
                   ? 'bg-accent-soft text-accent border border-[var(--accent-base)]/40'
@@ -1030,15 +1079,15 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
               }`}
             >
               <Terminal className="w-3.5 h-3.5 text-accent flex-shrink-0" />
-              <span>Bảng điều khiển (Console)</span>
+              <span>Console</span>
               {errorCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-danger-soft text-danger border border-danger/30 flex items-center gap-0.5 flex-shrink-0 tabular-nums">
+                <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-danger-soft text-danger border border-danger/30 flex items-center gap-0.5 flex-shrink-0 tabular-nums">
                   <span>{errorCount}</span>
                   <span className="hidden sm:inline">lỗi</span>
                 </span>
               )}
               {warnCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-warning-soft text-warning border border-warning/30 flex items-center gap-0.5 flex-shrink-0 tabular-nums">
+                <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-warning-soft text-warning border border-warning/30 flex items-center gap-0.5 flex-shrink-0 tabular-nums">
                   <span>{warnCount}</span>
                 </span>
               )}
@@ -1057,7 +1106,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
               <ListChecks className="w-3.5 h-3.5 text-warning flex-shrink-0" />
               <span>Vấn đề</span>
               <span
-                className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums flex-shrink-0 ${
+                className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums flex-shrink-0 ${
                   staticIssues.length > 0
                     ? 'bg-warning-soft text-warning border border-warning/30'
                     : 'bg-panel text-muted border border-subtle'
@@ -1081,7 +1130,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                 <GitFork className="w-3.5 h-3.5 text-accent flex-shrink-0" />
                 <span>Cây DOM</span>
                 {!isEmptyPreview && domInspector.nodeCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums bg-panel text-muted border border-subtle flex-shrink-0">
+                  <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums bg-panel text-muted border border-subtle flex-shrink-0">
                     {domInspector.nodeCount.toLocaleString('vi-VN')}
                   </span>
                 )}
@@ -1249,10 +1298,10 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                           }
                           className={`flex flex-wrap sm:flex-nowrap items-start justify-between gap-2 px-2.5 py-1.5 rounded-[var(--radius-xs)] transition-colors ${
                             msg.type === 'error'
-                              ? 'bg-danger-soft text-danger border-l-2 border-danger'
+                              ? 'bg-danger-soft text-danger border border-danger/25'
                               : msg.type === 'warn'
-                              ? 'bg-warning-soft text-warning border-l-2 border-warning'
-                              : 'hover:bg-[var(--border-subtle)] text-primary'
+                              ? 'bg-warning-soft text-warning border border-warning/25'
+                              : 'hover:bg-[var(--border-subtle)] text-primary border border-transparent'
                           } ${isJumpable ? 'cursor-pointer hover:brightness-105' : ''}`}
                         >
                           <div className="flex items-start gap-2 flex-1 min-w-0">
@@ -1263,13 +1312,13 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                               {msg.type === 'info' && <Info className="w-3.5 h-3.5 text-info" />}
                             </span>
 
-                            <span className="text-[10px] text-muted flex-shrink-0 select-none pt-0.5">
+                            <span className="text-[11px] text-muted flex-shrink-0 select-none pt-0.5">
                               {msg.time}
                             </span>
 
                             {repeatCount > 1 && (
                               <span
-                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums flex-shrink-0 ${
+                                className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums flex-shrink-0 ${
                                   msg.type === 'error'
                                     ? 'bg-danger text-accent-on'
                                     : 'bg-warning text-primary'
@@ -1284,7 +1333,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                               <span>{msg.message}</span>
                               {locLabel && (
                                 <span
-                                  className={`ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold underline decoration-dotted ${
+                                  className={`ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] text-[11px] font-semibold underline decoration-dotted ${
                                     msg.type === 'warn'
                                       ? 'bg-elevated text-warning border border-warning/30'
                                       : 'bg-elevated text-danger border border-danger/30'
@@ -1354,7 +1403,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                     </button>
                   </div>
 
-                  <span className="hidden sm:inline text-[10px] text-muted whitespace-nowrap flex-shrink-0">
+                  <span className="hidden sm:inline text-[11px] text-muted whitespace-nowrap flex-shrink-0">
                     Kiểm tra tĩnh tự động (HTML, CSS &amp; liên kết tệp)
                   </span>
                 </div>
@@ -1372,10 +1421,10 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                       const isInfo = issue.severity === 'info';
                       const isError = issue.severity === 'error';
                       const cardTone = isError
-                        ? 'bg-danger-soft text-danger border-l-2 border-danger'
+                        ? 'bg-danger-soft text-danger border border-danger/25'
                         : isInfo
-                        ? 'bg-accent-soft/40 text-info border-l-2 border-[var(--accent-base)]/60'
-                        : 'bg-warning-soft text-warning border-l-2 border-warning';
+                        ? 'bg-accent-soft/40 text-info border border-[var(--accent-base)]/25'
+                        : 'bg-warning-soft text-warning border border-warning/25';
                       const badgeTone = isError
                         ? 'bg-elevated text-danger border border-danger/30'
                         : isInfo
@@ -1405,7 +1454,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                               ? `Nhấp để nhảy tới ${locLabel || 'vị trí gợi ý'} trong trình soạn thảo`
                               : undefined
                           }
-                          className={`flex flex-wrap sm:flex-nowrap items-start justify-between gap-2 px-2.5 py-1.5 rounded-[var(--radius-xs)] cursor-pointer hover:brightness-105 transition-all ${cardTone}`}
+                          className={`flex flex-wrap sm:flex-nowrap items-start justify-between gap-2 px-2.5 py-1.5 rounded-[var(--radius-xs)] cursor-pointer hover:brightness-105 transition-colors ${cardTone}`}
                         >
                           <div className="flex items-start gap-2 flex-1 min-w-0">
                             {isError ? (
@@ -1415,21 +1464,21 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                             ) : (
                               <AlertTriangle className="w-3.5 h-3.5 text-warning flex-shrink-0 mt-0.5" />
                             )}
-                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase font-sans flex-shrink-0 ${badgeTone}`}>
+                            <span className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] text-[11px] font-semibold font-sans flex-shrink-0 ${badgeTone}`}>
                               {badgeLabel}
                             </span>
                             <div className="flex-1 min-w-0 break-words">
-                              <div className="font-sans text-xs text-primary">
+                              <div className="font-sans text-xs text-primary leading-snug">
                                 <span>{issue.message}</span>
                                 {locLabel && (
-                                  <span className={`ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold underline decoration-dotted ${badgeTone}`}>
+                                  <span className={`ml-2 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] text-[11px] font-mono font-semibold underline decoration-dotted ${badgeTone}`}>
                                     <LocateFixed className="w-2.5 h-2.5 flex-shrink-0" />
                                     <span>{locLabel}</span>
                                   </span>
                                 )}
                               </div>
                               {issue.codeSnippet && (
-                                <div className="mt-0.5 text-[10px] text-secondary font-mono truncate">
+                                <div className="mt-0.5 text-[11px] text-secondary font-mono break-all">
                                   {issue.codeSnippet}
                                 </div>
                               )}
@@ -1442,7 +1491,7 @@ const PreviewPaneInner: React.FC<PreviewPaneProps> = ({
                                 e.stopPropagation();
                                 onApplyIssueQuickFix(issue);
                               }}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--radius-xs)] bg-elevated border border-default text-primary hover:bg-accent-soft hover:text-accent hover:border-[var(--accent-base)]/40 text-[10px] font-sans font-semibold whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--radius-xs)] bg-elevated border border-default text-primary hover:bg-accent-soft hover:text-accent hover:border-[var(--accent-base)]/40 text-[11px] font-sans font-semibold whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
                             >
                               <Wrench className="w-3 h-3 flex-shrink-0" />
                               <span>{issue.quickFix.label}</span>

@@ -53,7 +53,7 @@ export async function runCloudDiagnostic(currentUser: User | null): Promise<Clou
 
   const envRtdbUrl = String((import.meta as any).env?.VITE_FIREBASE_DATABASE_URL || '').trim();
   const hasInvalidEnvRtdbUrl = Boolean(envRtdbUrl) && !normalizeRealtimeDatabaseUrl(envRtdbUrl);
-  const configRtdbUrl = String(firebaseConfig?.databaseURL || '').trim();
+  const configRtdbUrl = String((firebaseConfig as any)?.databaseURL || '').trim();
   const configuredRtdbUrl = rtdbUrl || '';
 
   if (isFirebaseConfigValid && hasApiKey && hasAuthDomain && hasProjectId && hasAppId) {

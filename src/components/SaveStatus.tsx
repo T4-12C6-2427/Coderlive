@@ -63,7 +63,7 @@ export const SaveStatus: React.FC<SaveStatusProps> = ({
       <div
         title={isTouch ? undefined : currentCollab.tooltip}
         aria-label={currentCollab.label}
-        className={`inline-flex items-center gap-1.5 px-2 py-0.5 xl:px-2.5 xl:py-1 rounded-full text-xs font-medium border transition-colors whitespace-nowrap flex-shrink-0 select-none ${currentCollab.className}`}
+        className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] text-xs font-medium transition-colors whitespace-nowrap flex-shrink-0 select-none ${currentCollab.className}`}
       >
         {currentCollab.icon}
         <span className="hidden xl:inline text-[11px] leading-none font-medium">
@@ -124,9 +124,9 @@ export const SaveStatus: React.FC<SaveStatusProps> = ({
       onClick={!isLoggedIn && state === 'unsaved' ? onLoginClick : undefined}
       title={isTouch ? undefined : current.tooltip}
       aria-label={current.label}
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 xl:px-2.5 xl:py-1 rounded-full text-xs font-medium border transition-colors whitespace-nowrap flex-shrink-0 select-none ${
+      className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] text-xs font-medium transition-colors whitespace-nowrap flex-shrink-0 select-none ${
         current.className
-      } ${!isLoggedIn && state === 'unsaved' ? 'cursor-pointer hover:border-[var(--color-warning)]' : ''}`}
+      } ${!isLoggedIn && state === 'unsaved' ? 'cursor-pointer hover:opacity-85' : ''}`}
     >
       {current.icon}
       <span className="hidden xl:inline text-[11px] leading-none font-medium">

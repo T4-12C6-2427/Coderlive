@@ -135,15 +135,15 @@ export const Modal: React.FC<ModalProps> = ({
           </div>
         )}
         {(title || showCloseButton) && (
-          <div className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3.5 sm:py-4 border-b border-subtle flex-shrink-0">
-            <div className="min-w-0">
+          <div className="flex items-start justify-between gap-3 px-4 sm:px-6 py-3.5 sm:py-4 border-b border-subtle flex-shrink-0">
+            <div className="min-w-0 flex-1">
               {title && (
-                <h3 id={titleId} className="text-sm sm:text-base font-semibold text-primary truncate">
+                <h3 id={titleId} className="text-sm sm:text-base font-semibold text-primary line-clamp-2 leading-snug break-words">
                   {title}
                 </h3>
               )}
               {description && (
-                <p id={descId} className="text-xs text-secondary mt-0.5 truncate">
+                <p id={descId} className="text-xs text-secondary mt-0.5 line-clamp-2 leading-relaxed break-words">
                   {description}
                 </p>
               )}

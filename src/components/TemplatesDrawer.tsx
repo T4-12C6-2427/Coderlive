@@ -417,7 +417,7 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
         {/* Mục Gần đây (tối đa 4 mẫu dùng gần nhất) */}
         {recentTemplates.length > 0 && !hasActiveFilters && (
           <section className="space-y-2.5">
-            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-muted">
               <Clock className="w-3.5 h-3.5 text-accent" />
               <span>Gần đây</span>
             </div>
@@ -427,13 +427,13 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
                   key={`recent-${tmpl.id}`}
                   type="button"
                   onClick={() => handleOpenTemplate(tmpl)}
-                  className="min-h-[48px] text-left p-2.5 rounded-[var(--radius-md)] bg-elevated hover:bg-[var(--border-subtle)] border border-default hover:border-[var(--accent-base)]/40 transition-colors flex items-center justify-between gap-2 cursor-pointer group"
+                  className="min-h-[52px] text-left p-2.5 rounded-[var(--radius-md)] bg-elevated hover:bg-[var(--border-subtle)] border border-default hover:border-[var(--accent-base)]/40 transition-colors flex items-start justify-between gap-2 cursor-pointer group"
                 >
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold text-primary group-hover:text-accent truncate">
+                    <div className="text-xs font-semibold text-primary group-hover:text-accent line-clamp-2 leading-snug">
                       {tmpl.name}
                     </div>
-                    <div className="text-[11px] text-muted truncate">
+                    <div className="text-[11px] text-muted line-clamp-1 mt-0.5">
                       {tmpl.category}
                     </div>
                   </div>
@@ -497,10 +497,10 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
                             ? `Bỏ thích mẫu ${tmpl.name}`
                             : `Yêu thích mẫu ${tmpl.name}`
                         }
-                        className={`absolute top-2.5 right-2.5 z-10 min-w-[44px] min-h-[44px] md:min-w-[34px] md:min-h-[34px] rounded-[var(--radius-sm)] border flex items-center justify-center transition-colors cursor-pointer ${
+                        className={`absolute top-2.5 right-2.5 z-10 min-w-[44px] min-h-[44px] md:min-w-[34px] md:min-h-[34px] rounded-[var(--radius-sm)] border shadow-xs flex items-center justify-center transition-colors cursor-pointer ${
                           isFav
                             ? 'bg-warning-soft text-warning border-[var(--color-warning)]/40'
-                            : 'bg-elevated/90 text-muted hover:text-primary border-default'
+                            : 'bg-elevated/95 text-secondary hover:text-primary border-default'
                         }`}
                       >
                         <Star
@@ -520,12 +520,12 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
 
                       <div className="p-3.5 flex-1 flex flex-col gap-2 w-full">
                         <div className="flex items-start justify-between gap-2">
-                          <h3 className="text-sm font-semibold text-primary group-hover:text-accent transition-colors line-clamp-1">
+                          <h3 className="text-sm font-semibold text-primary group-hover:text-accent transition-colors line-clamp-2 leading-snug">
                             {tmpl.name}
                           </h3>
                         </div>
 
-                        <p className="text-xs text-secondary line-clamp-2 leading-relaxed min-h-[2.4em]">
+                        <p className="text-xs text-secondary line-clamp-3 leading-relaxed min-h-[2.4em]">
                           {tmpl.description}
                         </p>
 
@@ -539,24 +539,10 @@ export const TemplatesDrawer: React.FC<TemplatesDrawerProps> = ({
                         </div>
 
                         <div className="mt-auto pt-2.5 border-t border-subtle flex items-center justify-between gap-2 text-[11px] text-muted">
-                          <div className="flex items-center gap-1">
-                            {hasHtml && (
-                              <span className="px-1.5 py-0.5 rounded bg-panel border border-subtle font-mono text-[10px]">
-                                HTML
-                              </span>
-                            )}
-                            {hasCss && (
-                              <span className="px-1.5 py-0.5 rounded bg-panel border border-subtle font-mono text-[10px]">
-                                CSS
-                              </span>
-                            )}
-                            {hasJs && (
-                              <span className="px-1.5 py-0.5 rounded bg-panel border border-subtle font-mono text-[10px]">
-                                JS
-                              </span>
-                            )}
-                          </div>
-                          <span className="font-mono tabular-nums">{lineCount} dòng</span>
+                          <span className="font-mono text-[11px] text-secondary">
+                            {[hasHtml && 'HTML', hasCss && 'CSS', hasJs && 'JS'].filter(Boolean).join(' · ')}
+                          </span>
+                          <span className="font-mono tabular-nums flex-shrink-0">{lineCount} dòng</span>
                         </div>
                       </div>
                     </button>

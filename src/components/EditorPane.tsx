@@ -7,7 +7,7 @@ import { Decoration, DecorationSet, EditorView, keymap } from '@codemirror/view'
 import { EditorState, Extension, Prec, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { yCollab, ySyncAnnotation, ySyncFacet, yUndoManagerKeymap } from 'y-codemirror.next';
 import * as Y from 'yjs';
-import { AlignLeft, Eye, FolderOpen, FolderTree, Link2, Loader2, Lock, Maximize2, MessageSquare, Minimize2, PanelLeftOpen, Plus, Redo2, Undo2, X } from 'lucide-react';
+import { AlignLeft, Eye, FolderOpen, FolderTree, Image as ImageIcon, Link2, Loader2, Lock, Maximize2, MessageSquare, Minimize2, PanelLeftOpen, Plus, Redo2, Undo2, X } from 'lucide-react';
 import {
   ThemeMode,
   EditorTab,
@@ -15,6 +15,7 @@ import {
   PresenceUser,
   RemoteInsertFlash,
   CollabLineComment,
+  VfsNode,
   VfsNodeType,
   VfsWorkspaceState,
 } from '../types';
@@ -29,7 +30,7 @@ import {
   detectPathContext,
 } from '../lib/cmPathAutocomplete';
 import { vfsNodesToProjectFiles } from '../lib/projectFileRules';
-import { FileBinaryViewer } from './FileBinaryViewer';
+import { buildQuickMediaSnippet, MEDIA_DRAG_MIME } from '../lib/mediaSnippetBuilder';
 import { FileExplorer, ImportedVfsFileItem } from './FileExplorer';
 import {
   addInsertFlashesEffect,
@@ -442,10 +443,18 @@ interface EditorPaneProps {
   onVfsOpenZipImport?: () => void;
   getVfsReferenceCount?: (nodeId: string) => number;
   issueCountsByFileId?: Record<string, number>;
+  missingLocalAssetIds?: Set<string>;
+  onQuickInsertMedia?: (node: VfsNode, filePath: string) => void;
+  onOpenInsertMediaModal?: (node?: VfsNode, filePath?: string) => void;
+  onCopyMediaPath?: (filePath: string) => void;
+  insertSnippetRequest?: { snippet: string; nonce: number } | null;
   autoLink?: boolean;
   onToggleAutoLink?: () => void;
   onNoticeToast?: (message: string, variant?: 'info' | 'warning') => void;
   isExportingZip?: boolean;
+  treeOnlyMode?: boolean;
+  activeMediaNodeId?: string | null;
+  canUseCloudStorage?: boolean;
 }
 
 const EditorPaneInner: React.FC<EditorPaneProps> = ({
@@ -518,10 +527,18 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
   onVfsOpenZipImport,
   getVfsReferenceCount,
   issueCountsByFileId,
+  missingLocalAssetIds,
+  onQuickInsertMedia,
+  onOpenInsertMediaModal,
+  onCopyMediaPath,
+  insertSnippetRequest,
   autoLink = true,
   onToggleAutoLink,
   onNoticeToast,
   isExportingZip = false,
+  treeOnlyMode = false,
+  activeMediaNodeId = null,
+  canUseCloudStorage,
 }) => {
   const onInterceptUndoRef = useRef(onInterceptUndo);
   onInterceptUndoRef.current = onInterceptUndo;
@@ -546,7 +563,9 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
   const lastJumpNonceRef = useRef<number>(0);
   const lastCursorJumpNonceRef = useRef<number>(0);
   const lastAppliedHighlightNonceRef = useRef<number>(0);
+  const lastInsertSnippetNonceRef = useRef<number>(0);
   const cursorFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [isMediaDragOverEditor, setIsMediaDragOverEditor] = useState(false);
 
   useEffect(() => {
     if (closeMenusNonce <= 0) return;
@@ -817,6 +836,78 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
     }
     return activeTab;
   }, [useVfsEditor, activeVfsLanguage, activeTab]);
+
+  // Chèn đoạn mã tại vị trí con trỏ hiện tại khi người dùng bấm "Chèn nhanh" hoặc từ MediaInsertModal
+  useEffect(() => {
+    if (!insertSnippetRequest || insertSnippetRequest.nonce === lastInsertSnippetNonceRef.current) {
+      return;
+    }
+    const view = editorViewRef.current;
+    if (!view || isReadOnlyRef.current) return;
+    lastInsertSnippetNonceRef.current = insertSnippetRequest.nonce;
+    try {
+      const sel = view.state.selection.main;
+      const snippet = insertSnippetRequest.snippet;
+      view.dispatch({
+        changes: { from: sel.from, to: sel.to, insert: snippet },
+        selection: { anchor: sel.from + snippet.length },
+        scrollIntoView: true,
+        userEvent: 'input.complete',
+      });
+      view.focus();
+    } catch {}
+  }, [insertSnippetRequest, activeVfsFileId, activeTab]);
+
+  const handleEditorDragOver = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (isReadOnly || activeVfsFileForViewer) return;
+      if (!e.dataTransfer.types?.includes(MEDIA_DRAG_MIME)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      if (!isMediaDragOverEditor) setIsMediaDragOverEditor(true);
+    },
+    [isReadOnly, activeVfsFileForViewer, isMediaDragOverEditor]
+  );
+
+  const handleEditorDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsMediaDragOverEditor(false);
+    }
+  }, []);
+
+  const handleEditorDrop = useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      const raw = e.dataTransfer.getData(MEDIA_DRAG_MIME);
+      setIsMediaDragOverEditor(false);
+      if (!raw || isReadOnly || activeVfsFileForViewer) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        const payload = JSON.parse(raw) as { path?: string; mime?: string };
+        if (!payload.path) return;
+        const snippet = buildQuickMediaSnippet({
+          targetFilePath: payload.path,
+          targetMime: payload.mime,
+          activeEditorFilePath: activeVfsPath,
+          activeEditorTab: activeTab,
+        });
+        const view = editorViewRef.current;
+        if (view) {
+          const dropPos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+          const pos = typeof dropPos === 'number' ? dropPos : view.state.selection.main.head;
+          view.dispatch({
+            changes: { from: pos, to: pos, insert: snippet },
+            selection: { anchor: pos + snippet.length },
+            scrollIntoView: true,
+            userEvent: 'input.drop',
+          });
+          view.focus();
+          onNoticeToast?.(`Đã chèn ${payload.path} vào mã nguồn.`, 'info');
+        }
+      } catch {}
+    },
+    [isReadOnly, activeVfsFileForViewer, activeVfsPath, activeTab, onNoticeToast]
+  );
 
   const activeCollabYText = useMemo(() => {
     if (!isCollabEditorReady || !collabYDoc) return null;
@@ -1657,6 +1748,58 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
     ];
   }, [activeTab]);
 
+  if (treeOnlyMode && vfsState) {
+    return (
+      <div className="flex flex-col h-full w-full overflow-hidden select-none bg-transparent text-primary">
+        <FileExplorer
+          nodes={vfsState.nodes}
+          activeFileId={activeMediaNodeId || vfsState.activeFileId}
+          expandedFolderIds={vfsState.expandedFolderIds}
+          isReadOnly={isReadOnly}
+          isCollabVirtualMode={!useVfsEditor}
+          activeCollabTab={activeTab}
+          onSelectCollabTab={(t) => {
+            onTabChange(t);
+          }}
+          onSelectFile={(fid) => {
+            onVfsSelectFile?.(fid);
+          }}
+          onToggleFolder={(fid) => onVfsToggleFolder?.(fid)}
+          onCreateNode={(pid, type, name) =>
+            onVfsCreateNode ? onVfsCreateNode(pid, type, name) : { ok: false }
+          }
+          onRenameNode={(nid, name) =>
+            onVfsRenameNode ? onVfsRenameNode(nid, name) : { ok: false }
+          }
+          onMoveNode={(nid, targetPid) =>
+            onVfsMoveNode ? onVfsMoveNode(nid, targetPid) : { ok: false }
+          }
+          onDeleteNode={(nid) => onVfsDeleteNode?.(nid)}
+          onDeleteNodes={(nids) => onVfsDeleteNodes?.(nids)}
+          onImportFiles={onVfsImportFiles}
+          onResetSample={() => onVfsResetSample?.()}
+          onExportZip={() => onVfsExportZip?.()}
+          onDuplicateNode={onVfsDuplicateNode}
+          onOpenZipImport={onVfsOpenZipImport}
+          getReferenceCount={getVfsReferenceCount}
+          issueCountsByFileId={issueCountsByFileId}
+          missingLocalAssetIds={missingLocalAssetIds}
+          projectId={projectScopeId}
+          onQuickInsertMedia={onQuickInsertMedia}
+          onOpenInsertMediaModal={onOpenInsertMediaModal}
+          onCopyMediaPath={onCopyMediaPath}
+          isCollabMode={isCollabMode}
+          currentUserId={currentUserId}
+          canUseCloudStorage={canUseCloudStorage}
+          onNoticeToast={onNoticeToast}
+          onCollapse={() => onToggleExplorer?.()}
+          isExportingZip={isExportingZip}
+          className="border-r-0"
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col h-full w-full overflow-hidden select-none bg-transparent text-primary">
       {/* Editor Top Bar (Explorer Toggle + Tabs) */}
@@ -1764,7 +1907,7 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
               {/* CSS Tab (if enabled) */}
               {enabledLanguages.includes('css') && (
                 <div
-                  className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-all flex-shrink-0 ${
+                  className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-colors flex-shrink-0 ${
                     activeTab === 'css'
                       ? 'bg-accent-soft border border-[var(--accent-base)]/40 shadow-xs'
                       : 'hover:bg-[var(--border-subtle)]'
@@ -1773,7 +1916,7 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
                   <button
                     type="button"
                     onClick={() => onTabChange('css')}
-                    className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                    className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                       activeTab === 'css' ? 'text-accent pr-1.5' : 'text-secondary hover:text-primary'
                     }`}
                   >
@@ -1803,7 +1946,7 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
               {/* JS Tab (if enabled) */}
               {enabledLanguages.includes('js') && (
                 <div
-                  className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-all flex-shrink-0 ${
+                  className={`flex items-center group/tab rounded-[var(--radius-sm)] transition-colors flex-shrink-0 ${
                     activeTab === 'js'
                       ? 'bg-accent-soft border border-[var(--accent-base)]/40 shadow-xs'
                       : 'hover:bg-[var(--border-subtle)]'
@@ -1812,7 +1955,7 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
                   <button
                     type="button"
                     onClick={() => onTabChange('js')}
-                    className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                    className={`touch-target-h flex items-center gap-1.5 pl-3 pr-2.5 py-1.5 rounded-[var(--radius-sm)] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                       activeTab === 'js' ? 'text-accent pr-1.5' : 'text-secondary hover:text-primary'
                     }`}
                   >
@@ -1887,7 +2030,7 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
           )}
 
           {isReadOnly && (
-            <div className="flex items-center gap-1 ml-2 px-2 py-0.5 rounded text-[10px] bg-warning-soft text-warning border border-warning font-medium whitespace-nowrap flex-shrink-0">
+            <div className="flex items-center gap-1 ml-2 px-2 py-0.5 rounded-[var(--radius-xs)] text-[11px] bg-warning-soft text-warning border border-warning/40 font-medium whitespace-nowrap flex-shrink-0">
               <Lock className="w-3 h-3" />
               <span>{readOnlyBadgeText}</span>
             </div>
@@ -1914,7 +2057,7 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
               <MessageSquare className="w-3 h-3" />
               <span className="hidden sm:inline">Bình luận</span>
               {resolvedTabComments.length > 0 && (
-                <span className="font-mono text-[10px] tabular-nums">
+                <span className="font-mono text-[11px] tabular-nums">
                   ({openCommentCount > 0 ? openCommentCount : resolvedTabComments.length})
                 </span>
               )}
@@ -1940,6 +2083,19 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
               <Link2 className="w-3 h-3 flex-shrink-0" />
               <span className="hidden xl:inline">Tự nhúng CSS/JS</span>
               <span className="xl:hidden">Tự nhúng</span>
+            </button>
+          )}
+
+          {useVfsEditor && !isReadOnly && onOpenInsertMediaModal && (
+            <button
+              type="button"
+              onClick={() => onOpenInsertMediaModal()}
+              className="touch-target-h flex items-center gap-1 px-2 py-1 rounded-[var(--radius-xs)] text-[11px] font-medium text-secondary hover:text-primary hover:bg-[var(--border-subtle)] transition-colors cursor-pointer whitespace-nowrap"
+              title={isTouch ? undefined : 'Chèn hình ảnh, GIF, âm thanh hoặc video'}
+              aria-label="Chèn media"
+            >
+              <ImageIcon className="w-3.5 h-3.5 text-accent flex-shrink-0" strokeWidth={1.75} />
+              <span className="hidden sm:inline">Chèn media</span>
             </button>
           )}
 
@@ -2019,7 +2175,7 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
             >
               <FileExplorer
                 nodes={vfsState.nodes}
-                activeFileId={vfsState.activeFileId}
+                activeFileId={activeMediaNodeId || vfsState.activeFileId}
                 expandedFolderIds={vfsState.expandedFolderIds}
                 isReadOnly={isReadOnly}
                 isCollabVirtualMode={!useVfsEditor}
@@ -2051,8 +2207,14 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
                 onOpenZipImport={onVfsOpenZipImport}
                 getReferenceCount={getVfsReferenceCount}
                 issueCountsByFileId={issueCountsByFileId}
+                missingLocalAssetIds={missingLocalAssetIds}
+                projectId={projectScopeId}
+                onQuickInsertMedia={onQuickInsertMedia}
+                onOpenInsertMediaModal={onOpenInsertMediaModal}
+                onCopyMediaPath={onCopyMediaPath}
                 isCollabMode={isCollabMode}
                 currentUserId={currentUserId}
+                canUseCloudStorage={canUseCloudStorage}
                 onNoticeToast={onNoticeToast}
                 onCollapse={onToggleExplorer}
                 isExportingZip={isExportingZip}
@@ -2131,11 +2293,32 @@ const EditorPaneInner: React.FC<EditorPaneProps> = ({
               </div>
             </div>
           ) : activeVfsFileForViewer && activeVfsNode ? (
-            <div className="flex-1 min-h-0 overflow-hidden">
-              <FileBinaryViewer node={activeVfsNode} filePath={activeVfsPath || activeVfsNode.name} />
+            <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center bg-panel gap-2">
+              <FolderOpen className="w-8 h-8 text-accent" strokeWidth={1.5} />
+              <p className="text-sm font-semibold text-primary truncate max-w-full">
+                {activeVfsNode.name}
+              </p>
+              <p className="text-xs text-secondary max-w-xs">
+                Tệp media đang hiển thị ở khung xem trước bên phải. Hãy chọn tệp mã nguồn (HTML/CSS/JS) để chỉnh sửa code.
+              </p>
             </div>
           ) : (
-            <div className="flex-1 min-h-0 overflow-hidden">
+            <div
+              className="flex-1 min-h-0 overflow-hidden relative"
+              onDragOver={handleEditorDragOver}
+              onDragLeave={handleEditorDragLeave}
+              onDrop={handleEditorDrop}
+            >
+              {isMediaDragOverEditor && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-2 z-20 rounded-[var(--radius-md)] border-2 border-dashed border-accent bg-accent-soft/20 flex items-center justify-center"
+                >
+                  <span className="px-3 py-1.5 rounded-[var(--radius-sm)] bg-elevated border border-accent text-xs font-semibold text-accent shadow-[var(--shadow-sm)]">
+                    Thả vào đây để chèn thẻ media tại vị trí con trỏ
+                  </span>
+                </div>
+              )}
               {isCollabEditorReady ? (
                 <CollabCodeMirrorSurface
                   key={editorKey}
